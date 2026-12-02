@@ -9,6 +9,10 @@ trap 'rm -rf "$stage"' EXIT
 files="$stage/files"
 mkdir -p "$files/$v"
 cp "dist/macos/Warmpixel-Remote-$v-macos-arm64.zip" "$files/Warmpixel-Remote-macos-arm64.zip"
+if [[ -f "dist/macos/Warmpixel-Remote-$v-macos-arm64-notarized.zip" ]]; then
+  cp "dist/macos/Warmpixel-Remote-$v-macos-arm64-notarized.zip" "$files/Warmpixel-Remote-macos-arm64-notarized.zip"
+  ln -f "$files/Warmpixel-Remote-macos-arm64-notarized.zip" "$files/Warmpixel-Remote-macos-arm64.zip"
+fi
 for arch in amd64 arm64; do
   cp "dist/windows/WarmpixelRemote-$v-$arch.exe" "$files/WarmpixelRemote-$arch.exe"
 done

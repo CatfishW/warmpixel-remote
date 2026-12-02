@@ -95,6 +95,12 @@ func manifest(version, notes, dir string, androidCode int) {
 	key := loadKey()
 	files := map[string]file{}
 	for name, plat := range platforms {
+		if plat == "darwin-arm64" {
+			const notarized = "Warmpixel-Remote-macos-arm64-notarized.zip"
+			if _, err := os.Stat(filepath.Join(dir, "files", notarized)); err == nil {
+				name = notarized
+			}
+		}
 		p := filepath.Join(dir, "files", name)
 		f, err := os.Open(p)
 		if err != nil {

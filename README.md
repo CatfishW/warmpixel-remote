@@ -16,7 +16,7 @@
 
 | 平台 | 主控 | 被控 | 0.3.0 获取与更新 |
 | --- | --- | --- | --- |
-| macOS 13+，Apple Silicon | 支持 | ScreenCaptureKit / VideoToolbox | Developer ID 签名的 App，支持桌面自动更新 |
+| macOS 13+，Apple Silicon | 支持 | ScreenCaptureKit / VideoToolbox | Apple 已公证的 Developer ID 签名 App，支持桌面自动更新 |
 | Windows 10 2004+ / 11，x64、ARM64 | 支持 | DXGI / Media Foundation | 对应架构的 EXE，支持桌面自动更新 |
 | Linux x86_64，Ubuntu 22.04 / 24.04 | 支持 | X11 / FFmpeg | 按发行版选择 tar.gz，支持桌面自动更新 |
 | Android 7+ | 支持 | — | 同一发布证书的 APK，更新安装由系统确认 |
@@ -74,7 +74,7 @@ go build -o bin/wpr-server ./cmd/wpr-server
 
 | 构建目标 | 入口与额外依赖 |
 | --- | --- |
-| macOS | `scripts/build-macos-app.sh`，Xcode 命令行工具。默认本地签名，正式分发设置 `IDENTITY` |
+| macOS | `scripts/build-macos-app.sh`，Xcode 命令行工具。默认本地签名，正式分发设置 `IDENTITY`，再运行 `scripts/notarize-macos.sh` |
 | Windows | `scripts/build-windows.sh`，Zig、LLVM 的 llvm-cvtres，安装对应的 Rust gnullvm targets |
 | Linux | `DISTRO=24.04 scripts/build-linux.sh` 或选择 22.04，需要 Docker 和 Rust 的 x86_64-unknown-linux-gnu target |
 | Android | `ANDROID_VARIANT=Debug scripts/build-android.sh`，JDK 17+、Android SDK 35、NDK 与四种 Android Rust targets。发布包须使用原发布密钥 |

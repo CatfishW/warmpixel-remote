@@ -1,3 +1,5 @@
+//go:build darwin
+
 // scktest: does creating a pion PeerConnection first break ScreenCaptureKit?
 package main
 
@@ -7,8 +9,8 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/pion/webrtc/v4"
 	"github.com/CatfishW/warmpixel-remote/internal/native"
+	"github.com/pion/webrtc/v4"
 )
 
 func init() { runtime.LockOSThread() }

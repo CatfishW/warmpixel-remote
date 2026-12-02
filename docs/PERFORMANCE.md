@@ -22,6 +22,6 @@
 ## 更新与传输
 
 - 从线上 0.2.1 清单对应的 Linux 安装包启动，在没有用户点击更新的情况下验证新清单、下载、替换并启动 0.3.0。更新前后的设备代码和设备密钥一致。
-- Android API 36 模拟器从 0.2.1 原地安装同签名的 0.3.0，应用可启动并呈现主控首页。
-- Windows x64 / ARM64 已交叉编译并核对 PE 架构。macOS Apple Silicon 已构建并验证 Developer ID 签名。Windows DXGI 实机高刷与物理移动设备的触控到上屏延迟尚未测量。
+- Android API 36 模拟器从 0.2.1 原地安装同签名的 0.3.0，应用可启动并呈现主控首页。另一次测试中，旧版自动从生产通道下载的 APK 与签名清单中的 SHA-256 一致。
+- Windows x64 / ARM64 已交叉编译并核对 PE 架构。macOS Apple Silicon 发行包已通过 Apple 公证、stapler 票据验证和 Gatekeeper 验证。Windows DXGI 实机高刷与物理移动设备的触控到上屏延迟尚未测量。
 - 美东与成都在加固前后均完成真实 UDP 和 TCP TURN 分配及随机载荷回传。生产节点上的加固二进制均由 Go 1.27.4 构建。对该信令与 TURN 服务运行 govulncheck 时，没有报告命中的已知漏洞。
