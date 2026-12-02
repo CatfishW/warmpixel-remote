@@ -472,6 +472,8 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		sc.minimumFrameInterval = CMTimeMake(1, fps);
 		sc.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 		sc.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+        sc.colorSpaceName = kCGColorSpaceITUR_709;
+        if (@available(macOS 15.0, *)) sc.captureDynamicRange = SCCaptureDynamicRangeSDR;
 		sc.showsCursor = cfg->show_cursor ? YES : NO;
 		sc.queueDepth = 3;
 		sc.scalesToFit = YES;

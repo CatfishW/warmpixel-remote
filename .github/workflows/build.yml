@@ -30,3 +30,15 @@ jobs:
           cargo test --locked --workspace
           npm test --prefix web
           go test ./...
+  windows-hdr:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Calibrate the production HDR shader on D3D11 WARP
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /O2 /std:c11 /TC /Iinternal\native tools\hdrtest\warp.c internal\native\hdr_windows.c /Fe:hdr-test.exe /link d3d11.lib dxgi.lib dxguid.lib
+          if errorlevel 1 exit /b 1
+          hdr-test.exe
