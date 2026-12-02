@@ -39,6 +39,11 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSROOT=%%i"
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /O2 /std:c11 /TC /Iinternal\native tools\hdrtest\warp.c internal\native\hdr_windows.c /Fe:hdr-test.exe /link d3d11.lib dxgi.lib dxguid.lib
+          cl /nologo /O2 /std:c11 /DCOBJMACROS /DCINTERFACE /TC /Iinternal\native tools\hdrtest\warp.c internal\native\hdr_windows.c /Fe:hdr-test.exe /link d3d11.lib dxgi.lib dxguid.lib
           if errorlevel 1 exit /b 1
           hdr-test.exe
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test verification code persistence on Windows
+        run: go test ./internal/host/config.go ./internal/host/config_rotation_test.go

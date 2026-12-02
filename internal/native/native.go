@@ -89,9 +89,10 @@ type Video struct {
 	handle cgo.Handle
 	sink   VideoSink
 	// OnStop is called (from a native thread) when the OS ends the capture stream.
-	OnStop func(reason string)
-	mu     sync.Mutex
-	done   bool
+	onStop        func(reason string)
+	stoppedReason string
+	mu            sync.Mutex
+	done          bool
 }
 
 func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
@@ -115,8 +116,31 @@ func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
 	return v, nil
 }
 
-func (v *Video) Keyframe()           { C.wpr_video_keyframe(v.h) }
-func (v *Video) SetBitrate(kbps int) { C.wpr_video_bitrate(v.h, C.int32_t(kbps)) }
+func (v *Video) Keyframe() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.done {
+		C.wpr_video_keyframe(v.h)
+	}
+}
+func (v *Video) SetBitrate(kbps int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.done {
+		C.wpr_video_bitrate(v.h, C.int32_t(kbps))
+	}
+}
+
+// The OS can stop capture during startup, before the session has installed it.
+func (v *Video) SetStopHandler(f func(string)) {
+	v.mu.Lock()
+	v.onStop = f
+	reason, done := v.stoppedReason, v.done
+	v.mu.Unlock()
+	if !done && reason != "" {
+		go f(reason)
+	}
+}
 
 func (v *Video) Stop() {
 	v.mu.Lock()
@@ -137,10 +161,19 @@ func wprOnVideoStopped(h C.uintptr_t, reason *C.char) {
 		return
 	}
 	v.mu.Lock()
-	done, f := v.done, v.OnStop
+	if v.done || v.stoppedReason != "" {
+		v.mu.Unlock()
+		return
+	}
+	text := C.GoString(reason)
+	if text == "" {
+		text = "capture stopped"
+	}
+	v.stoppedReason = text
+	f := v.onStop
 	v.mu.Unlock()
-	if !done && f != nil {
-		go f(C.GoString(reason))
+	if f != nil {
+		go f(text)
 	}
 }
 

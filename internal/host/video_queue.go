@@ -27,6 +27,10 @@ func newVideoQueue() *videoQueue { return &videoQueue{ready: make(chan struct{},
 func (q *videoQueue) offer(data []byte, key bool, capture int64, encode int32) (request bool, dropped int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.pending != nil && q.pending.key && !key {
+		q.needKey = true
+		return q.requestLocked(), 1
+	}
 	if q.pending != nil {
 		q.spare, q.pending = q.pending, nil
 		q.needKey = true
@@ -34,11 +38,7 @@ func (q *videoQueue) offer(data []byte, key bool, capture int64, encode int32) (
 	}
 	if len(data) == 0 || len(data) > 16<<20 || (q.needKey && !key) {
 		q.needKey = true
-		if time.Since(q.lastRequest) >= 250*time.Millisecond {
-			q.lastRequest = time.Now()
-			request = true
-		}
-		return request, dropped + 1
+		return q.requestLocked(), dropped + 1
 	}
 	f := q.spare
 	if f == nil {
@@ -53,6 +53,13 @@ func (q *videoQueue) offer(data []byte, key bool, capture int64, encode int32) (
 	default:
 	}
 	return false, dropped
+}
+func (q *videoQueue) requestLocked() bool {
+	if time.Since(q.lastRequest) < 500*time.Millisecond {
+		return false
+	}
+	q.lastRequest = time.Now()
+	return true
 }
 func (q *videoQueue) take() *encodedFrame {
 	q.mu.Lock()

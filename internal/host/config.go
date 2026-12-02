@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +24,8 @@ type Pairing struct {
 }
 
 type Settings struct {
+	TempRevision   uint64 `json:"tempRevision,omitempty"`
+	WatchOnly      bool   `json:"watchOnly,omitempty"`
 	Server         string `json:"server"`
 	DeviceID       string `json:"deviceId"`
 	DeviceSecret   string `json:"deviceSecret"`
@@ -130,8 +134,14 @@ func (c *Config) Get() Settings {
 func (c *Config) Update(f func(s *Settings)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	old := c.S
+	c.S.Pairings = append([]Pairing(nil), old.Pairings...)
 	f(&c.S)
-	return c.saveLocked()
+	if err := c.saveLocked(); err != nil {
+		c.S = old
+		return err
+	}
+	return nil
 }
 
 func (c *Config) saveLocked() error {
@@ -139,29 +149,57 @@ func (c *Config) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), ".host-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(b); err == nil {
+		err = tmp.Sync()
+	}
+	if e := tmp.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	for i := 0; ; i++ {
+		err = os.Rename(tmp.Name(), c.path)
+		// A Windows reader or a scanner can briefly hold the destination open.
+		if err == nil || runtime.GOOS != "windows" || i == 3 || (!errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.Errno(32))) {
+			return err
+		}
+		time.Sleep(time.Duration(20<<i) * time.Millisecond)
+	}
 }
 
-// MaybeRotateTemp refreshes the temporary password per policy.
+// RotateTemp persists the new code before making it visible to local clients.
+func (c *Config) RotateTemp() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rotateLocked()
+}
+
+func (c *Config) rotateLocked() error {
+	old := c.S
+	code := NewTempPassword()
+	for code == old.TempPassword {
+		code = NewTempPassword()
+	}
+	c.S.TempPassword, c.S.TempIssued = code, time.Now().Unix()
+	c.S.TempRevision++
+	if err := c.saveLocked(); err != nil {
+		c.S = old
+		return err
+	}
+	return nil
+}
+
 func (c *Config) MaybeRotateTemp(sessionEnded bool) {
-	c.Update(func(s *Settings) {
-		age := time.Since(time.Unix(s.TempIssued, 0))
-		rotate := false
-		switch s.TempRefresh {
-		case "session":
-			rotate = sessionEnded
-		case "1h":
-			rotate = age > time.Hour
-		case "24h":
-			rotate = age > 24*time.Hour
-		}
-		if rotate {
-			s.TempPassword = NewTempPassword()
-			s.TempIssued = time.Now().Unix()
-		}
-	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	age := time.Since(time.Unix(c.S.TempIssued, 0))
+	if (c.S.TempRefresh == "session" && sessionEnded) || (c.S.TempRefresh == "1h" && age >= time.Hour) || (c.S.TempRefresh == "24h" && age >= 24*time.Hour) {
+		_ = c.rotateLocked()
+	}
 }

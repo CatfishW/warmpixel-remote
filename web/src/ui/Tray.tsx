@@ -2,7 +2,8 @@
 // one-click copy, who is controlling this Mac, quick connect, quick actions.
 import { useEffect, useState } from 'preact/hooks';
 import { Icon, Mark } from './icons.tsx';
-import { api, events, LocalState } from '../local.ts';
+import { useLocalCode } from './useLocalCode.ts';
+import { api, events } from '../local.ts';
 import { copyText } from '../native.ts';
 import { Device, fmtId, syncDevices } from '../store.ts';
 
@@ -15,11 +16,10 @@ const post = (m: any) => {
 const OS: Record<string, string> = { darwin: 'macOS', windows: 'Windows', linux: 'Linux' };
 
 export function Tray() {
-  const [st, setSt] = useState<LocalState | null>(null);
+  const { st, refresh, rotate, rotating, feedback } = useLocalCode();
   const [show, setShow] = useState(false);
   const [copied, setCopied] = useState('');
   const [devices, setDevices] = useState<Device[]>([]);
-  const refresh = () => api<LocalState>('state').then(setSt).catch(() => {});
 
   useEffect(() => {
     refresh();
@@ -94,21 +94,22 @@ export function Tray() {
         <button class="btn icon-only" title="一键复制验证码" onClick={() => copy('code', st.temp)}>
           <Icon name={copied === 'code' ? 'check' : 'copy'} />
         </button>
-        <button class="btn icon-only" title="换一个验证码" onClick={() => api<LocalState>('temp/refresh', {}).then(setSt)}>
+        <button class="btn icon-only" title="换一个验证码" aria-label="换一个验证码" disabled={rotating} onClick={rotate}>
           <Icon name="refresh" />
         </button>
       </div>
+      {feedback && <div class="small dim" role="status">{feedback}</div>}
       <button class="btn primary wide" style={{ marginTop: 10 }} onClick={() => copy('both', invite)}>
         <Icon name={copied === 'both' ? 'check' : 'copy'} size="sm" /> {copied === 'both' ? '已复制，发给对方即可' : '一键复制 代码 + 验证码'}
       </button>
 
       {sessions.length > 0 && (
         <>
-          <div class="tray-label">正在控制本机</div>
+          <div class="tray-label">本机会话</div>
           {sessions.map((s) => (
             <div class="row between tray-row" key={s.id}>
               <span class="ellipsis">
-                <Icon name="eye" size="sm" /> {s.name} <span class="small faint">{s.ip}</span>
+                <Icon name="eye" size="sm" /> {s.name} <span class="small dim">{s.view ? '只观看' : '远程控制'}</span> <span class="small faint">{s.ip}</span>
               </span>
               <button class="btn danger sm" onClick={() => api('kick', { session: s.id }).then(refresh)}>
                 断开

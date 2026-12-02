@@ -30,6 +30,7 @@ var Version = "0.1.0"
 
 // Event is pushed to the local UI (desktop app) — incoming requests, session changes.
 type Event struct {
+	View    bool   `json:"view,omitempty"`
 	Type    string `json:"type"` // "status" | "request" | "session" | "session-end" | "lockout"
 	Session string `json:"session,omitempty"`
 	Name    string `json:"name,omitempty"`
@@ -42,6 +43,7 @@ type Event struct {
 
 type Agent struct {
 	RelaySettings *relay.Store
+	systemRoutes  relay.SystemRoutes
 	Cfg           *Config
 	Events        chan Event
 
@@ -50,9 +52,9 @@ type Agent struct {
 	online     bool
 	iceSrv     []webrtc.ICEServer
 	relays     json.RawMessage
-	pending    map[string]*knock    // session id -> handshake in progress
-	sessions   map[string]*Session  // session id -> live session
-	asks       map[string]chan bool // session id -> local accept/deny
+	pending    map[string]*knock             // session id -> handshake in progress
+	sessions   map[string]*Session           // session id -> live session
+	asks       map[string]chan localDecision // session id -> local accept/deny
 	failures   []time.Time
 	acctLinked bool
 }
@@ -80,15 +82,20 @@ type authOffer struct {
 	Tag  string `json:"tag,omitempty"`
 }
 
+type localDecision struct{ accept, view bool }
+
 type caps struct {
-	Codecs []string `json:"codecs"`
-	W      int      `json:"w"`
-	H      int      `json:"h"`
-	FPS    int      `json:"fps"`
-	Touch  bool     `json:"touch"`
-	Kbps   int      `json:"kbps"`
-	View   bool     `json:"view"` // view-only: the host ignores this controller's input
-	Mode   string   `json:"mode"` // "" (desktop) | "tunnel" (port mapping) | "terminal" (shell only) — no capture for the last two
+	AllRegions bool     `json:"allRegions,omitempty"`
+	FreshRoute bool     `json:"freshRoute,omitempty"`
+	ViewAuth   bool     `json:"viewAuth,omitempty"`
+	Codecs     []string `json:"codecs"`
+	W          int      `json:"w"`
+	H          int      `json:"h"`
+	FPS        int      `json:"fps"`
+	Touch      bool     `json:"touch"`
+	Kbps       int      `json:"kbps"`
+	View       bool     `json:"view"` // view-only: the host ignores this controller's input
+	Mode       string   `json:"mode"` // "" (desktop) | "tunnel" (port mapping) | "terminal" (shell only) — no capture for the last two
 }
 
 type body struct {
@@ -107,22 +114,23 @@ type body struct {
 }
 
 type knock struct {
-	sid     string
-	from    string
-	ip      string
-	name    string
-	os      string
-	caps    caps
-	ctlY    map[string][]byte // kind -> controller share
-	parties map[string]*pake.Party
-	keys    map[string][]byte // kind -> ISK
-	created time.Time
+	tempRevision uint64
+	sid          string
+	from         string
+	ip           string
+	name         string
+	os           string
+	caps         caps
+	ctlY         map[string][]byte // kind -> controller share
+	parties      map[string]*pake.Party
+	keys         map[string][]byte // kind -> ISK
+	created      time.Time
 }
 
 func NewAgent(cfg *Config) *Agent {
 	return &Agent{
 		Cfg: cfg, RelaySettings: relay.NewStore(filepath.Dir(cfg.path)), Events: make(chan Event, 64),
-		pending: map[string]*knock{}, sessions: map[string]*Session{}, asks: map[string]chan bool{},
+		pending: map[string]*knock{}, sessions: map[string]*Session{}, asks: map[string]chan localDecision{},
 	}
 }
 
@@ -352,8 +360,7 @@ func (a *Agent) handle(from, ip string, b *body) {
 	}
 }
 
-func (a *Agent) prsFor(kind string) ([]byte, bool) {
-	st := a.Cfg.Get()
+func prsFor(st Settings, kind string) ([]byte, bool) {
 	switch {
 	case kind == "temp" && st.TempPassword != "":
 		return []byte(strings.ToUpper(st.TempPassword)), true
@@ -388,7 +395,21 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 	if b.Caps != nil {
 		k.caps = *b.Caps
 	}
+	k.tempRevision = st.TempRevision
+	k.caps.View = k.caps.View || k.caps.ViewAuth || st.WatchOnly
+	if (k.caps.View && k.caps.Mode != "") || (k.caps.Mode == "terminal" && (!st.AllowTerminal || !termSupported)) {
+		a.sendTo(from, body{K: "deny", S: b.S, Reason: "mode-disabled"})
+		return
+	}
+	ci := "wpr1|" + st.DeviceID
+	if k.caps.ViewAuth {
+		ci += "|view"
+	}
 	asking := len(b.Auth) == 1 && b.Auth[0].Kind == "ask"
+	if asking && k.caps.Mode != "" {
+		a.sendTo(from, body{K: "deny", S: b.S, Reason: "mode-disabled"})
+		return
+	}
 	locked := false
 	for _, ao := range b.Auth {
 		if ao.Kind == "temp" || ao.Kind == "perm" || ao.Kind == "acct" {
@@ -404,7 +425,7 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 		if locked && ao.Kind != "ask" && !strings.HasPrefix(ao.Kind, "pair:") {
 			continue
 		}
-		prs, ok := a.prsFor(ao.Kind)
+		prs, ok := prsFor(st, ao.Kind)
 		if !ok {
 			continue
 		}
@@ -412,7 +433,7 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 		if err != nil || len(y) != 32 {
 			continue
 		}
-		p, err := pake.New(prs, []byte("wpr1|"+st.DeviceID), sid)
+		p, err := pake.New(prs, []byte(ci), sid)
 		if err != nil {
 			continue
 		}
@@ -449,14 +470,16 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 
 	if asking {
 		// No password: the local user decides.
-		ch := make(chan bool, 1)
+		ch := make(chan localDecision, 1)
 		a.asks[b.S] = ch
 		a.mu.Unlock()
 		a.sendTo(from, body{K: "wait", S: b.S})
-		a.emit(Event{Type: "request", Session: b.S, Name: k.name, OS: k.os, IP: ip})
+		a.emit(Event{Type: "request", Session: b.S, Name: k.name, OS: k.os, IP: ip, View: k.caps.View})
 		ok := false
 		select {
-		case ok = <-ch:
+		case d := <-ch:
+			ok = d.accept
+			k.caps.View = k.caps.View || d.view
 		case <-time.After(60 * time.Second):
 		}
 		a.mu.Lock()
@@ -476,13 +499,13 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 }
 
 // Decide answers a pending "request control" prompt from the local UI.
-func (a *Agent) Decide(session string, accept bool) {
+func (a *Agent) Decide(session string, accept, view bool) {
 	a.mu.Lock()
 	ch := a.asks[session]
 	a.mu.Unlock()
 	if ch != nil {
 		select {
-		case ch <- accept:
+		case ch <- localDecision{accept, view}:
 		default:
 		}
 	}
@@ -496,6 +519,16 @@ func (a *Agent) onConfirm(from string, b *body) {
 	}
 	a.mu.Unlock()
 	if k == nil || k.from != from || time.Since(k.created) > 2*time.Minute {
+		return
+	}
+	current := a.Cfg.Get()
+	if b.Kind == "temp" && current.TempRevision != k.tempRevision {
+		a.sendTo(from, body{K: "deny", S: b.S, Reason: "code-changed"})
+		return
+	}
+	k.caps.View = k.caps.View || current.WatchOnly
+	if k.caps.View && k.caps.Mode != "" {
+		a.sendTo(from, body{K: "deny", S: b.S, Reason: "mode-disabled"})
 		return
 	}
 	isk := k.keys[b.Kind]
@@ -526,7 +559,7 @@ func (a *Agent) onConfirm(from string, b *body) {
 	a.mu.Lock()
 	a.sessions[b.S] = s
 	a.mu.Unlock()
-	a.emit(Event{Type: "session", Session: b.S, Name: k.name, OS: k.os, IP: k.ip, Detail: b.Kind})
+	a.emit(Event{Type: "session", Session: b.S, Name: k.name, OS: k.os, IP: k.ip, Detail: b.Kind, View: k.caps.View})
 	if err := s.start(); err != nil {
 		log.Printf("session %s start: %v", b.S[:8], err)
 		if errors.Is(err, relay.ErrUnavailable) {
@@ -543,14 +576,20 @@ func (a *Agent) sessionEnded(s *Session) {
 		delete(a.sessions, s.id)
 	}
 	left := len(a.sessions)
+	lastController := !s.caps.View && s.connected.Load()
+	for _, other := range a.sessions {
+		if !other.caps.View {
+			lastController = false
+			break
+		}
+	}
 	a.mu.Unlock()
 	a.emit(Event{Type: "session-end", Session: s.id, Name: s.name})
 	if left == 0 {
-		st := a.Cfg.Get()
 		a.Cfg.MaybeRotateTemp(true)
-		if st.LockOnEnd {
-			go lockHost()
-		}
+	}
+	if lastController && a.Cfg.Get().LockOnEnd {
+		go lockHost()
 	}
 }
 

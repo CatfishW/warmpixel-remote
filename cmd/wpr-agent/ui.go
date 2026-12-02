@@ -91,10 +91,10 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 			pairs = append(pairs, map[string]any{"id": p.ID, "name": p.Name, "created": p.Created, "lastUsed": p.LastUsed})
 		}
 		return map[string]any{
-			"id": st.DeviceID, "temp": st.TempPassword, "online": a.Online(), "server": st.Server, "name": st.Name,
+			"id": st.DeviceID, "temp": st.TempPassword, "tempRevision": st.TempRevision, "online": a.Online(), "server": st.Server, "name": st.Name,
 			"hasPerm": st.PermPassword != "", "sessions": a.Sessions(), "pairings": pairs,
 			"perms":    map[string]bool{"screen": native.Perm(native.PermScreen), "input": native.Perm(native.PermInput)},
-			"settings": map[string]any{"tempRefresh": st.TempRefresh, "allowAsk": st.AllowAsk, "allowFiles": st.AllowFiles, "allowClipboard": st.AllowClipboard, "allowAudio": st.AllowAudio, "allowTerminal": st.AllowTerminal, "allowPower": st.AllowPower, "lockOnEnd": st.LockOnEnd, "maxFps": st.MaxFPS, "autostart": autostart.Enabled(), "autoUpdate": !st.NoAutoUpdate},
+			"settings": map[string]any{"tempRefresh": st.TempRefresh, "watchOnly": st.WatchOnly, "allowAsk": st.AllowAsk, "allowFiles": st.AllowFiles, "allowClipboard": st.AllowClipboard, "allowAudio": st.AllowAudio, "allowTerminal": st.AllowTerminal, "allowPower": st.AllowPower, "lockOnEnd": st.LockOnEnd, "maxFps": st.MaxFPS, "autostart": autostart.Enabled(), "autoUpdate": !st.NoAutoUpdate},
 			"update":   upd.snapshot(),
 			"version":  host.Version,
 			"account":  map[string]any{"user": st.AccountUser, "linked": a.AccountLinked()},
@@ -167,7 +167,15 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		}()
 	})
 	api("temp/refresh", func(w http.ResponseWriter, r *http.Request) {
-		a.Cfg.Update(func(s *host.Settings) { s.TempPassword = host.NewTempPassword(); s.TempIssued = time.Now().Unix() })
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", 405)
+			return
+		}
+		if err := a.Cfg.RotateTemp(); err != nil {
+			http.Error(w, "验证码未能保存，旧码仍有效", 500)
+			return
+		}
+		uiBroadcast(host.Event{Type: "temp-changed"})
 		writeJSON(w, state())
 	})
 	api("settings", func(w http.ResponseWriter, r *http.Request) {
@@ -175,6 +183,7 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 			Name           *string `json:"name"`
 			PermPassword   *string `json:"permPassword"`
 			TempRefresh    *string `json:"tempRefresh"`
+			WatchOnly      *bool   `json:"watchOnly"`
 			AllowAsk       *bool   `json:"allowAsk"`
 			AllowFiles     *bool   `json:"allowFiles"`
 			AllowClipboard *bool   `json:"allowClipboard"`
@@ -192,7 +201,7 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 			http.Error(w, "bad json", 400)
 			return
 		}
-		a.Cfg.Update(func(s *host.Settings) {
+		if err := a.Cfg.Update(func(s *host.Settings) {
 			if in.Name != nil {
 				s.Name = strings.TrimSpace(*in.Name)
 			}
@@ -207,6 +216,7 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 					*dst = *v
 				}
 			}
+			set(&s.WatchOnly, in.WatchOnly)
 			set(&s.AllowAsk, in.AllowAsk)
 			set(&s.AllowFiles, in.AllowFiles)
 			set(&s.AllowClipboard, in.AllowClipboard)
@@ -229,7 +239,10 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 				}
 				s.Pairings = out
 			}
-		})
+		}); err != nil {
+			http.Error(w, "设置保存失败", 500)
+			return
+		}
 		if in.AutoUpdate != nil {
 			a.Cfg.Update(func(s *host.Settings) { s.NoAutoUpdate = !*in.AutoUpdate })
 			if *in.AutoUpdate {
@@ -297,9 +310,10 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		var in struct {
 			Session string `json:"session"`
 			Accept  bool   `json:"accept"`
+			View    bool   `json:"view"`
 		}
 		json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in)
-		a.Decide(in.Session, in.Accept)
+		a.Decide(in.Session, in.Accept, in.View)
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	api("kick", func(w http.ResponseWriter, r *http.Request) {

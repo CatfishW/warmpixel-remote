@@ -15,7 +15,8 @@ export interface Device {
 }
 
 export interface ViewPrefs {
-  quality: 'auto' | 'smooth' | 'hd' | 'ultra' | 'uhd' | 'original';
+  brightness: number; // local video presentation, 50–120 percent
+  quality: 'auto' | 'text' | 'smooth' | 'hd' | 'ultra' | 'uhd' | 'original';
   fps: number;
   maxKbps: number; // 0 = auto
   codec: 'auto' | 'H264' | 'H265' | 'AV1';
@@ -177,7 +178,7 @@ const defaultName = () => {
 
 export function loadPrefs(): ViewPrefs {
   const d: ViewPrefs = {
-    quality: 'auto', fps: 0, maxKbps: 0, codec: 'auto', cursor: 'local', scale: 'fit', audio: true, clipboard: true,
+    quality: 'auto', brightness: 100, fps: 0, maxKbps: 0, codec: 'auto', cursor: 'local', scale: 'fit', audio: true, clipboard: true,
     stats: false, macToWin: true, touchMode: 'trackpad', layout: 'office', name: defaultName(),
     touchKeys: true, touchHaptics: true, touchSpeed: 1, touchLook: 1, forceRelay: false, dockHidden: false,
   };
@@ -196,6 +197,7 @@ export const fmtId = (id: string) => id.replace(/\D/g, '').replace(/(\d{3})(?=\d
 
 /** Quality presets → (max long edge in px, max kbps). */
 export const QUALITY: Record<ViewPrefs['quality'], { label: string; edge: number; kbps: number }> = {
+  text: { label: '文字优先', edge: 0, kbps: 0 },
   auto: { label: '自动 · 跟随窗口', edge: 0, kbps: 0 },
   smooth: { label: '流畅 720P', edge: 1280, kbps: 8000 },
   hd: { label: '高清 1080P', edge: 1920, kbps: 24000 },

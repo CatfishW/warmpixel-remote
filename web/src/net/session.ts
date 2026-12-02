@@ -3,6 +3,7 @@
 // delay); input and control go over pre-negotiated data channels.
 import initClient, { Handshake, BrowserPeer, AdaptiveVideo } from '../generated/client.js';
 import wasmURL from '../generated/client_bg.wasm?url';
+import { PictureWatch, type PictureState } from './video-settings.ts';
 import type { MotionKind } from '../input/proto.ts';
 import { Signal, rankRelays, pickIce } from './signal.ts';
 import { readRelaySettings } from './relay-store.ts';
@@ -19,6 +20,10 @@ export interface Credentials {
 }
 
 export interface Caps {
+  view?: boolean;
+  viewAuth?: boolean;
+  freshRoute?: boolean;
+  allRegions?: boolean;
   codecs: string[];
   w: number;
   h: number;
@@ -30,6 +35,7 @@ export interface Caps {
 }
 
 export interface Stats {
+  picture: PictureState;
   rtt: number; // ms, ICE round trip
   fps: number;
   kbps: number;
@@ -50,6 +56,8 @@ const DC = { ctl: 0, in: 1, key: 2, file: 3, term: 4, cur: 5 } as const;
 
 const DENY: Record<string, string> = {
   nopass: '对方未开启该验证方式',
+  'mode-disabled': '被控端未允许这种连接方式',
+  'code-changed': '对方已更换验证码，请输入新码',
   badpass: '验证码错误',
   locked: '尝试次数过多，对方已暂时锁定密码登录',
   rejected: '对方拒绝了你的请求',
@@ -137,6 +145,13 @@ export class RemoteSession extends EventTarget {
   private adaptation: AdaptiveVideo | null = null;
   private autoSize: { w: number; h: number } | null = null;
   private requestedVideo = '';
+  private desiredFPS = 60;
+  private textMode = false;
+  private picture = new PictureWatch();
+  private lastRefresh = -Infinity;
+  private hostReportAt = -Infinity;
+  private lastAdaptedReport = -Infinity;
+  captureSampleAt = -Infinity;
   private setupTimer = 0;
   private sampling = false;
   private askOnly = false;
@@ -157,10 +172,14 @@ export class RemoteSession extends EventTarget {
     this.timeline.push([label, Math.round(performance.now() - this.t0)]);
   }
 
-  constructor(hostId: string, sig: Signal) {
+  private readonly requestedView: boolean;
+  get viewOnly() { return this.requestedView || this.hello?.caps?.viewOnly === true; }
+
+  constructor(hostId: string, sig: Signal, requestedView = false) {
     super();
     this.hostId = hostId.replace(/\D/g, '');
     this.sig = sig;
+    this.requestedView = requestedView;
   }
 
   private set(s: SessionState) {
@@ -181,12 +200,10 @@ export class RemoteSession extends EventTarget {
   async start(cred: Credentials, name: string, caps: Caps) {
     const ice = this.sig.welcome?.ice || [];
     const signal = this.routeAbort.signal;
-    this.routeTask = readRelaySettings().then(cfg => routeFor(cfg, ice, signal)).then(route => {
-      if (!route.name && route.servers.length) {
-        // System relays are probed only when the selected route permits them.
-        void rankRelays(ice).then(rank => {
-          if (!this.pc && !signal.aborted) route.servers = browserIceServers(pickIce(ice, rank));
-        }).catch(() => {});
+    this.routeTask = readRelaySettings().then(cfg => routeFor(cfg, ice, signal)).then(async route => {
+      if (!caps.allRegions && !route.name && route.servers.length && ice.length > 1) {
+        const rank = await rankRelays(ice, 1800, caps.freshRoute).catch(() => []);
+        if (!signal.aborted) route.servers = browserIceServers(pickIce(ice, rank));
       }
       return route;
     }).catch(e => {
@@ -199,6 +216,7 @@ export class RemoteSession extends EventTarget {
     await initClient({ module_or_path: wasmURL });
     if (this.state === 'closed') return;
     this.auth = new Handshake(this.hostId);
+    if (this.requestedView) this.auth.restrict_to_view();
     this.adaptation = new AdaptiveVideo();
     this.sid = this.auth.id;
     this.offs.push(
@@ -273,7 +291,7 @@ export class RemoteSession extends EventTarget {
       this.sig.send(this.hostId, { k: 'confirm', s: this.sid, kind: a.kind, tag });
       return;
     }
-    this.fail(this.askOnly ? '握手失败' : '验证码错误');
+    this.fail(this.requestedView ? '只观看验证失败，请检查验证码并确认被控端已升级到 0.5.0 或以上' : this.askOnly ? '握手失败' : '验证码错误');
   }
 
   private async onOffer(sdp: string, mac: string) {
@@ -334,6 +352,7 @@ export class RemoteSession extends EventTarget {
         clearTimeout(this.setupTimer);
         this.connectMs = performance.now() - this.t0;
         this.mark('connected');
+        this.picture.reset(performance.now());
         this.set('connected');
         this.statsTimer = window.setInterval(() => {
           if (this.sampling) return;
@@ -366,6 +385,8 @@ export class RemoteSession extends EventTarget {
     }
     switch (m.t) {
       case 'hello':
+        if (this.requestedView && (!m.caps?.enforcedView || !m.caps?.viewOnly)) { this.fail('被控端未确认只观看权限'); return; }
+        if (this.hello) return;
         this.hello = m;
         break;
       case 'vstate':
@@ -373,10 +394,7 @@ export class RemoteSession extends EventTarget {
         break;
       case 'hstats':
         this.hstats = m;
-        if (this.adaptation && this.autoSize && this.vstate && this.adaptation.sample(
-          this.vstate.fps, m.fps || 0, m.hostMs || 0, this.stats.decodeMs || 0, this.stats.lossPct || 0)) {
-          this.applyAutoSize();
-        }
+        this.hostReportAt = performance.now();
         break;
       case 'pong': {
         this.stats.rtt = performance.now() - m.t0;
@@ -392,42 +410,56 @@ export class RemoteSession extends EventTarget {
 
   // ---- outgoing
   ctl(m: any) {
+    if ((!this.hello || this.viewOnly) && !['ping','video','audio','kf','recover-video','bye'].includes(m.t)) return;
     const c = this.ch.ctl;
     if (c?.readyState === 'open') c.send(JSON.stringify(m));
   }
   /** Unreliable, unordered: pointer motion. */
   motion(kind: MotionKind, x: number, y: number) {
+    if (!this.hello || this.viewOnly) return;
+    this.picture.activity(performance.now());
     this.peer?.motion(kind, x, y);
   }
   /** Reliable, ordered: buttons / keys / text. */
   input(b: Uint8Array | null) {
+    if (!this.hello || this.viewOnly) return;
+    this.picture.activity(performance.now());
     const c = this.ch.key;
     if (b && c?.readyState === 'open') c.send(b as any);
   }
   fileSend(b: Uint8Array) {
+    if (!this.hello || this.viewOnly) return;
     this.ch.file?.send(b as any);
   }
   termSend(b: Uint8Array) {
+    if (!this.hello || this.viewOnly) return;
     if (this.ch.term?.readyState === 'open') this.ch.term.send(b as any);
   }
 
-  private applyAutoSize() {
-    if (this.autoSize && this.adaptation && this.vstate) {
-      const scale = this.adaptation.percent / 100;
-      this.sendVideo({ ...this.vstate, w: this.autoSize.w * scale, h: this.autoSize.h * scale, kbps: 0 });
-    }
+  refreshPicture() {
+    const now = performance.now();
+    if (!this.hello || this.state !== 'connected' || now - this.lastRefresh < 750) return;
+    this.lastRefresh = now;
+    this.picture.activity(now);
+    this.ctl({ t: this.hello.caps?.videoRecovery ? 'recover-video' : 'kf' });
   }
 
-  setVideo(v: Partial<{ display: number; w: number; h: number; fps: number; maxKbps: number; kbps: number; cursor: string }>, automatic?: boolean) {
+  setVideo(v: Partial<{ display: number; w: number; h: number; fps: number; maxKbps: number; kbps: number; cursor: string }>, automatic?: boolean, text = false) {
     if (automatic !== undefined) {
-      if (!automatic || !this.autoSize || this.autoSize.w !== v.w || this.autoSize.h !== v.h) this.adaptation?.reset();
-      this.autoSize = automatic && v.w && v.h ? { w: v.w, h: v.h } : null;
+      const next = automatic || text ? { w: v.w ?? 0, h: v.h ?? 0 } : null;
+      if (this.textMode !== text || this.autoSize?.w !== next?.w || this.autoSize?.h !== next?.h || (v.fps && this.desiredFPS !== v.fps)) {
+        this.adaptation?.reset();
+      }
+      this.autoSize = next;
+      this.textMode = text;
+      if (v.fps) this.desiredFPS = v.fps;
     }
-    const scale = this.autoSize ? (this.adaptation?.percent || 100) / 100 : 1;
     const out = { ...this.vstate, ...v, kbps: v.kbps ?? 0 };
-    if (this.autoSize) {
+    if (this.autoSize && this.adaptation) {
+      const scale = this.textMode ? 1 : this.adaptation.percent / 100;
       out.w = this.autoSize.w * scale;
       out.h = this.autoSize.h * scale;
+      out.fps = this.adaptation.delivery_fps(this.desiredFPS);
     }
     this.sendVideo(out);
   }
@@ -447,6 +479,11 @@ export class RemoteSession extends EventTarget {
     const r = await pc.getStats();
     if (pc !== this.pc) return;
     let pairId = '';
+    let decoded = 0, incoming = false, freeze = false;
+    delete this.stats.decodeMs;
+    delete this.stats.jitterMs;
+    this.stats.fps = 0;
+    this.stats.kbps = 0;
     r.forEach((s: any) => {
       if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId;
       if (!pairId && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pairId = s.id;
@@ -457,15 +494,19 @@ export class RemoteSession extends EventTarget {
         const old = this.previousSample;
         if (old && old.id === now.id && now.ts > old.ts && now.frames >= old.frames && now.bytes >= old.bytes) {
           const ms = now.ts - old.ts, frames = now.frames - old.frames, emitted = now.emitted - old.emitted;
+          decoded = frames;
+          incoming = now.bytes > old.bytes;
           this.stats.kbps = Math.round((now.bytes - old.bytes) * 8 / ms);
           this.stats.fps = Math.round(frames * 1000 / ms);
           const lost = Math.max(0, now.lost - old.lost), received = Math.max(0, now.received - old.received);
           this.stats.lossPct = lost + received ? Math.round(lost * 1000 / (lost + received)) / 10 : 0;
-          this.stats.decodeMs = frames ? Math.max(0, Math.round((now.decode - old.decode) * 10000 / frames) / 10) : 0;
-          this.stats.jitterMs = emitted > 0 ? Math.max(0, Math.round((now.delay - old.delay) * 10000 / emitted) / 10) : 0;
+          if (frames && s.totalDecodeTime != null) this.stats.decodeMs = Math.max(0, Math.round((now.decode - old.decode) * 10000 / frames) / 10);
+          if (emitted > 0) this.stats.jitterMs = Math.max(0, Math.round((now.delay - old.delay) * 10000 / emitted) / 10);
         }
+        if (old?.id !== now.id && now.frames > 0) decoded = 1;
+        freeze = old?.id === now.id && (s.freezeCount || 0) > (this.stats.freeze ?? 0);
         this.previousSample = now;
-        this.stats.res = `${s.frameWidth || 0}×${s.frameHeight || 0}`;
+        if (s.frameWidth && s.frameHeight) this.stats.res = `${s.frameWidth}×${s.frameHeight}`;
         this.stats.freeze = s.freezeCount || 0;
         const codec = r.get(s.codecId);
         if (codec) this.stats.codec = codec.mimeType.replace('video/', '');
@@ -481,14 +522,36 @@ export class RemoteSession extends EventTarget {
       const lan = lc?.candidateType === 'host' && rc?.candidateType === 'host';
       const name = lc?.candidateType === 'relay' ? this.relayName : '';
       const fallback = (lc?.candidateType === 'relay' && this.relayFallback) || this.hstats?.relayFallback === true;
-      const label = name || remoteName || (fallback ? '系统备用' : '');
+      const region = this.sig.welcome?.relays?.find(node => {
+        const urls = this.sig.welcome?.ice.find(srv => srv.relay === node.id)?.urls || [];
+        const server = typeof lc?.url === 'string' && lc.candidateType === 'relay' ? lc.url.split('?')[0] : '';
+        return (server && (Array.isArray(urls) ? urls : [urls]).some(u => u.split('?')[0] === server)) ||
+          (rc?.candidateType === 'relay' && rc.address === node.host);
+      });
+      const label = name || remoteName || (fallback ? '系统备用' : region?.name || '');
       this.stats.path = relayed ? (label ? '中转 · ' + label : '中转') : lan ? 'P2P · 局域网' : 'P2P 直连';
     }
-    const h = this.hstats || {};
-    this.stats.hostEncMs = h.encMs ? Math.round(h.encMs * 10) / 10 : 0;
-    this.stats.hostMs = h.hostMs ? Math.round(h.hostMs * 10) / 10 : 0;
-    this.stats.bwe = h.bwe || 0;
-    this.stats.e2eMs = Math.round((this.stats.hostMs || 0) + (this.stats.rtt || 0) / 2 + (this.stats.jitterMs || 0) + (this.stats.decodeMs || 0) + 500 / this.displayHz);
+    const time = performance.now();
+    const h = time - this.hostReportAt < 3500 ? this.hstats : {};
+    this.stats.hostEncMs = h.encMs == null ? undefined : Math.round(h.encMs * 10) / 10;
+    this.stats.hostMs = h.hostMs == null ? undefined : Math.round(h.hostMs * 10) / 10;
+    this.stats.bwe = h.bwe;
+    if (time - this.captureSampleAt > 2500) delete (this.stats as any).captureToDisplayMs;
+    this.stats.e2eMs = decoded > 0 && this.stats.hostMs != null && this.stats.rtt != null && this.stats.decodeMs != null && this.stats.jitterMs != null
+      ? Math.round(this.stats.hostMs + this.stats.rtt / 2 + this.stats.jitterMs + this.stats.decodeMs + 500 / this.displayHz) : undefined;
+    if (this.hello && this.pc?.getReceivers().some(rx => rx.track?.kind === 'video')) {
+      if (this.picture.update(time, decoded, incoming, h.fps > 0 || h.queueDrops > 0, !document.hidden)) this.refreshPicture();
+      this.stats.picture = this.picture.state;
+    }
+    if (this.autoSize && this.adaptation && this.vstate && h.fps != null && this.hostReportAt !== this.lastAdaptedReport) {
+      this.lastAdaptedReport = this.hostReportAt;
+      const v = this.vstate;
+      const cadence = this.adaptation.delivery(this.desiredFPS, v.fps, v.w * v.h, h.fps, this.stats.fps,
+        h.kbps || 0, h.bwe || 0, this.stats.lossPct || 0, freeze, h.queueDrops || 0);
+      const resize = !this.textMode && !cadence && this.adaptation.sample(v.fps, h.fps, h.hostMs || 0, this.stats.decodeMs || 0,
+        v.fps <= 24 ? (this.stats.lossPct || 0) : 0);
+      if (cadence || resize) this.setVideo({});
+    }
     this.fire('stats', this.stats);
   }
 

@@ -14,7 +14,7 @@ const Panel = ({ title, children, wide }: { title: string; children: any; wide?:
 );
 
 // ------------------------------------------------------------------ display / quality
-export function DisplayPanel({ s, hello, prefs, setPrefs }: { s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void }) {
+export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect }: { onReselect: () => void; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void }) {
   const v = s.vstate || {};
   const displays: any[] = hello?.displays || [];
   return (
@@ -41,6 +41,7 @@ export function DisplayPanel({ s, hello, prefs, setPrefs }: { s: RemoteSession; 
           ))}
         </div>
       </div>
+      {prefs.quality === 'text' && <div class="small dim">保留源画面细节，最高 30 FPS。小字可配合「原始像素」查看。</div>}
       <div class="field">
         <label>帧率</label>
         <FpsPicker value={prefs.fps} onChange={(fps) => setPrefs({ fps })} />
@@ -54,15 +55,25 @@ export function DisplayPanel({ s, hello, prefs, setPrefs }: { s: RemoteSession; 
         <div class="row wrap">
           {(['fit', 'fill', '1:1'] as const).map((m) => (
             <button class={`btn ${prefs.scale === m ? 'active' : ''}`} onClick={() => setPrefs({ scale: m })}>
-              {{ fit: '适应窗口', fill: '拉伸铺满', '1:1': '原始 1:1' }[m]}
+              {{ fit: '适应窗口', fill: '拉伸铺满', '1:1': '原始像素' }[m]}
             </button>
           ))}
         </div>
       </div>
-      <Check label="本地绘制鼠标（更跟手）" checked={prefs.cursor === 'local'} onChange={(on) => setPrefs({ cursor: on ? 'local' : 'embed' })} />
+      <div class="field">
+        <label for="remote-luminance">观看亮度 · {prefs.brightness}%</label>
+        <input id="remote-luminance" type="range" min={50} max={120} step={5} value={prefs.brightness}
+          onInput={e => setPrefs({ brightness: Number(e.currentTarget.value) })} />
+      </div>
+      <div class="row wrap"><button class="btn sm" onClick={() => s.refreshPicture()}>刷新画面</button>
+        <button class="btn sm" title="断开当前会话并重新探测可用线路" onClick={onReselect}>重新选线连接</button>
+        {prefs.brightness !== 100 && <button class="btn sm" onClick={() => setPrefs({ brightness: 100 })}>恢复默认亮度</button>}
+      </div>
+      {!s.viewOnly && <Check label="本地绘制鼠标（更跟手）" checked={prefs.cursor === 'local'} onChange={(on) => setPrefs({ cursor: on ? 'local' : 'embed' })} />}
       <Check label="远程声音" checked={prefs.audio} onChange={(on) => setPrefs({ audio: on })} />
       <div class="small dim">
         当前：{v.w}×{v.h} @ {v.fps}fps · {v.codec} · {(v.kbps / 1000).toFixed(1)} Mbps
+        {s.hstats.colorMode && <div>{s.hstats.colorMode === 'hdr-sdr' ? 'HDR → SDR · GPU 色调映射' : s.hstats.colorMode === 'system-sdr' ? 'HDR 显示器 · 系统 SDR 采集' : 'SDR · BT.709'}</div>}
       </div>
     </Panel>
   );
@@ -565,11 +576,12 @@ export function StatsOverlay({ s, stats, hello }: { s: RemoteSession; stats: any
   const rows: [string, string][] = [
     ['画面', `${stats.codec || v.codec || '?'} · ${stats.res || `${v.w}×${v.h}`} · ${stats.fps ?? 0} fps`],
     ['网络延迟', `${stats.rtt ?? '?'} ms · ${stats.path || '…'}`],
-    ['端到端', `≈ ${stats.e2eMs ?? '?'} ms${x.captureToDisplayMs ? `（实测 ${x.captureToDisplayMs} ms）` : ''}`],
-    ['被控编码', `${stats.hostEncMs ?? '?'} ms · 采集→发出 ${stats.hostMs ?? '?'} ms`],
-    ...(s.hstats?.sendMs != null ? [['发送队列', `写入 RTP ${s.hstats.sendMs.toFixed(1)} ms · 本秒丢弃 ${s.hstats.queueDrops || 0} 帧`] as [string, string]] : []),
-    ['本机解码', `${stats.decodeMs ?? '?'} ms · 缓冲 ${stats.jitterMs ?? '?'} ms`],
-    ['码率', `${((stats.kbps || 0) / 1000).toFixed(1)} / ${((v.kbps || 0) / 1000).toFixed(1)} Mbps · 估计带宽 ${((stats.bwe || 0) / 1000).toFixed(0)}`],
+    ['画面状态', ({ waiting: '等待首帧', moving: '正在更新', quiet: '本秒没有新画面', recovering: '正在请求新画面' } as Record<string,string>)[stats.picture] || '等待采样'],
+    ['端到端', x.captureToDisplayMs != null ? `采集到显示 ${x.captureToDisplayMs} ms` : stats.e2eMs != null ? `≈ ${stats.e2eMs} ms` : '—'],
+    ['被控编码', stats.hostEncMs != null ? `${stats.hostEncMs} ms · 采集→发出 ${stats.hostMs ?? '—'} ms` : '—'],
+    ...(stats.hostMs != null && s.hstats?.sendMs != null ? [['发送队列', `写入 RTP ${s.hstats.sendMs.toFixed(1)} ms · 本秒丢弃 ${s.hstats.queueDrops || 0} 帧`] as [string, string]] : []),
+    ['本机解码', stats.decodeMs != null ? `${stats.decodeMs} ms · 缓冲 ${stats.jitterMs ?? '—'} ms` : '—'],
+    ['码率', `${((stats.kbps || 0) / 1000).toFixed(1)} / ${((s.hstats?.target ?? v.kbps ?? 0) / 1000).toFixed(1)} Mbps · 估计带宽 ${stats.bwe ? (stats.bwe / 1000).toFixed(1) + ' Mbps' : '—'}`],
     ['丢包', `${stats.lossPct ?? 0}% · 卡顿 ${stats.freeze ?? 0}`],
   ];
   const rtt = stats.rtt ?? 0;

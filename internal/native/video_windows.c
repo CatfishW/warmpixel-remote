@@ -113,6 +113,7 @@ typedef struct {
     float white_scale;
     int64_t next_white_poll;
     int force_bgra;
+    volatile LONG color_mode;
 	int have_desk;
 	uint8_t *ptr_buf;
 	UINT ptr_cap;
@@ -1618,75 +1619,71 @@ static IDXGIOutput *find_output(IDXGIAdapter1 *ad, const WCHAR *name, DXGI_OUTPU
 }
 
 static void hdr_white_target(video *v) {
-  UINT32 paths = 0, modes = 0;
-  memset(&v->white_info, 0, sizeof(v->white_info));
-  v->white_scale =
-      203.f / 80.f; // reference white if the display doesn't report one
-  v->next_white_poll = 0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) !=
-          ERROR_SUCCESS ||
-      !paths || !modes || paths > 256 || modes > 1024)
-    return;
-  DISPLAYCONFIG_PATH_INFO *p = calloc(paths, sizeof(*p));
-  DISPLAYCONFIG_MODE_INFO *m = calloc(modes, sizeof(*m));
-  if (p && m &&
-      QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, p, &modes, m, NULL) ==
-          ERROR_SUCCESS) {
-    for (UINT32 i = 0; i < paths; i++) {
-      DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {0};
-      source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-      source.header.size = sizeof(source);
-      source.header.adapterId = p[i].sourceInfo.adapterId;
-      source.header.id = p[i].sourceInfo.id;
-      if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
-          _wcsicmp(source.viewGdiDeviceName, v->dev_name) != 0)
-        continue;
-      v->white_info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
-      v->white_info.header.size = sizeof(v->white_info);
-      v->white_info.header.adapterId = p[i].targetInfo.adapterId;
-      v->white_info.header.id = p[i].targetInfo.id;
-      break;
-    }
-  }
-  free(p);
-  free(m);
+	UINT32 paths = 0, modes = 0;
+	memset(&v->white_info, 0, sizeof(v->white_info));
+	v->white_scale = 203.f / 80.f; // reference white if the display doesn't report one
+	v->next_white_poll = 0;
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS || !paths || !modes || paths > 256 ||
+	    modes > 1024)
+		return;
+	DISPLAYCONFIG_PATH_INFO *p = calloc(paths, sizeof(*p));
+	DISPLAYCONFIG_MODE_INFO *m = calloc(modes, sizeof(*m));
+	if (p && m && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, p, &modes, m, NULL) == ERROR_SUCCESS) {
+		for (UINT32 i = 0; i < paths; i++) {
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {0};
+			source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			source.header.size = sizeof(source);
+			source.header.adapterId = p[i].sourceInfo.adapterId;
+			source.header.id = p[i].sourceInfo.id;
+			if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+			    _wcsicmp(source.viewGdiDeviceName, v->dev_name) != 0)
+				continue;
+			v->white_info.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+			v->white_info.header.size = sizeof(v->white_info);
+			v->white_info.header.adapterId = p[i].targetInfo.adapterId;
+			v->white_info.header.id = p[i].targetInfo.id;
+			break;
+		}
+	}
+	free(p);
+	free(m);
 }
 
 static float hdr_white_scale(video *v) {
-  int64_t now = wpr_now_us();
-  if (v->white_info.header.size && now >= v->next_white_poll) {
-    v->next_white_poll = now + 3000000;
-    if (DisplayConfigGetDeviceInfo(&v->white_info.header) == ERROR_SUCCESS &&
-        v->white_info.SDRWhiteLevel >= 500 &&
-        v->white_info.SDRWhiteLevel <= 125000)
-      v->white_scale = v->white_info.SDRWhiteLevel / 1000.f;
-  }
-  return v->white_scale;
+	int64_t now = wpr_now_us();
+	if (v->white_info.header.size && now >= v->next_white_poll) {
+		v->next_white_poll = now + 3000000;
+		if (DisplayConfigGetDeviceInfo(&v->white_info.header) == ERROR_SUCCESS && v->white_info.SDRWhiteLevel >= 500 &&
+		    v->white_info.SDRWhiteLevel <= 125000)
+			v->white_scale = v->white_info.SDRWhiteLevel / 1000.f;
+	}
+	return v->white_scale;
 }
 
 static HRESULT dupl_create(video *v) {
 	dupl_release(v);
 	DXGI_OUTPUT_DESC od;
 	IDXGIOutput *o = find_output(v->adapter, v->dev_name, &od);
-	if (!o) return DXGI_ERROR_NOT_FOUND;
-        int hdr = 0;
-        IDXGIOutput6 *o6 = NULL;
-        if (!v->force_bgra && SUCCEEDED(IDXGIOutput_QueryInterface(
-                                  o, &IID_IDXGIOutput6, (void **)&o6))) {
-          DXGI_OUTPUT_DESC1 d;
-          hdr = SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d)) &&
-                (d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                 d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-          IDXGIOutput6_Release(o6);
-        }
-        if (hdr)
-          hdr_white_target(v);
-        HRESULT hr = E_FAIL;
+	if (!o)
+		return DXGI_ERROR_NOT_FOUND;
+	int hdr = 0;
+	IDXGIOutput6 *o6 = NULL;
+	if (SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput6, (void **)&o6))) {
+		DXGI_OUTPUT_DESC1 d;
+		hdr = SUCCEEDED(IDXGIOutput6_GetDesc1(o6, &d)) && (d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+		                                                   d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+		IDXGIOutput6_Release(o6);
+	}
+	InterlockedExchange(&v->color_mode, hdr ? 2 : 0);
+	hdr = hdr && !v->force_bgra;
+	if (hdr)
+		hdr_white_target(v);
+	HRESULT hr = E_FAIL;
 	for (int attempt = 0; attempt < 2; attempt++) {
 		IDXGIOutput5 *o5 = NULL;
 		if (SUCCEEDED(IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput5, (void **)&o5)) && o5) {
-            const DXGI_FORMAT fmts[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
-            hr = IDXGIOutput5_DuplicateOutput1(o5,(IUnknown *)v->dev,0,hdr ? 2 : 1,hdr ? fmts : fmts+1,&v->dupl);
+			const DXGI_FORMAT fmts[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+			hr = IDXGIOutput5_DuplicateOutput1(o5, (IUnknown *)v->dev, 0, hdr ? 2 : 1, hdr ? fmts : fmts + 1, &v->dupl);
 			IDXGIOutput5_Release(o5);
 		}
 		if (!v->dupl) {
@@ -1696,26 +1693,33 @@ static HRESULT dupl_create(video *v) {
 				IDXGIOutput1_Release(o1);
 			}
 		}
-		if (v->dupl || hr != E_ACCESSDENIED) break;
-		if (!wpr_attach_input_desktop()) break; // secure desktop and we are not SYSTEM
+		if (v->dupl || hr != E_ACCESSDENIED)
+			break;
+		if (!wpr_attach_input_desktop())
+			break; // secure desktop and we are not SYSTEM
 	}
 	IDXGIOutput_Release(o);
-	if (!v->dupl) return FAILED(hr) ? hr : E_FAIL;
+	if (!v->dupl)
+		return FAILED(hr) ? hr : E_FAIL;
 	DXGI_OUTDUPL_DESC dd;
 	IDXGIOutputDuplication_GetDesc(v->dupl, &dd);
 	v->rot = dd.Rotation;
 	v->out_w = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
 	v->out_h = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
-	WPR_DBG("video: duplicating %ls %dx%d rot=%d sysmem=%d", v->dev_name, v->out_w, v->out_h, (int)dd.Rotation, dd.DesktopImageInSystemMemory);
+	WPR_DBG("video: duplicating %ls %dx%d rot=%d sysmem=%d", v->dev_name, v->out_w, v->out_h, (int)dd.Rotation,
+	        dd.DesktopImageInSystemMemory);
 	return S_OK;
 }
 
 static HRESULT desk_ensure(video *v, ID3D11Texture2D *src) {
 	D3D11_TEXTURE2D_DESC d;
 	ID3D11Texture2D_GetDesc(src, &d);
-	if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && v->force_bgra) return E_FAIL;
-	if (v->desk && (int)d.Width == v->sw && (int)d.Height == v->sh && d.Format == v->capture_fmt) return S_OK;
-    wpr_hdr_free(v->hdr); v->hdr=NULL;
+	if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && v->force_bgra)
+		return E_FAIL;
+	if (v->desk && (int)d.Width == v->sw && (int)d.Height == v->sh && d.Format == v->capture_fmt)
+		return S_OK;
+	wpr_hdr_free(v->hdr);
+	v->hdr = NULL;
 	SAFE_RELEASE(v->vin_desk, ID3D11VideoProcessorInputView);
 	SAFE_RELEASE(v->vin_comp, ID3D11VideoProcessorInputView);
 	SAFE_RELEASE(v->comp_rtv, ID3D11RenderTargetView);
@@ -1739,18 +1743,25 @@ static HRESULT desk_ensure(video *v, ID3D11Texture2D *src) {
 	}
 	if (FAILED(hr)) {
 		WPR_DBG("video: desktop copy texture failed 0x%08lx", (unsigned long)hr);
-		if (dxgi_fatal(hr)) v->lost = 1;
+		if (dxgi_fatal(hr))
+			v->lost = 1;
 		return hr;
 	}
 	v->sw = (int)d.Width;
 	v->sh = (int)d.Height;
 	v->dfmt = n.Format;
-    v->capture_fmt = d.Format;
-    if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-        if (v->white_scale <= 0.f) hdr_white_target(v);
-        v->hdr=wpr_hdr_new(v->dev,v->desk);
-        if (!v->hdr) {v->force_bgra=1; dupl_release(v); return E_FAIL;}
-    }
+	v->capture_fmt = d.Format;
+	if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+		if (v->white_scale <= 0.f)
+			hdr_white_target(v);
+		v->hdr = wpr_hdr_new(v->dev, v->desk);
+		if (!v->hdr) {
+			v->force_bgra = 1;
+			dupl_release(v);
+			return E_FAIL;
+		}
+		InterlockedExchange(&v->color_mode, 1);
+	}
 	WPR_DBG("video: desktop surface %dx%d format %d", v->sw, v->sh, (int)d.Format);
 	return S_OK;
 }
@@ -2212,6 +2223,15 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		if (WaitForSingleObject(v->thread, 10000) == WAIT_OBJECT_0) video_destroy(v);
 	}
 	return id;
+}
+
+int wpr_video_color_mode(int64_t s) {
+	video *v = reg_lock(&g_vreg, s);
+	if (!v)
+		return 0;
+	LONG mode = InterlockedCompareExchange(&v->color_mode, 0, 0);
+	reg_unlock(&g_vreg);
+	return (int)mode;
 }
 
 void wpr_video_keyframe(int64_t s) {

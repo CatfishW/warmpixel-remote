@@ -7,6 +7,7 @@ import { stagger, takeReturning } from './fx/motion.ts';
 import { resolvedTheme, setTheme, themePref, ThemePref } from './fx/theme.ts';
 import { setSound, sfx, soundOn } from './fx/sound.ts';
 import { Device, ViewPrefs, fmtId, loadDevices, removeDevice, savePrefs, syncAccount, syncDevices, upsertDevice } from '../store.ts';
+import { useLocalCode } from './useLocalCode.ts';
 import { api, events, isLocal, LocalState } from '../local.ts';
 import { appUpdates, copyText } from '../native.ts';
 import { Relays } from './Relays.tsx';
@@ -21,7 +22,7 @@ interface Props {
   sigError: string;
   prefs: ViewPrefs;
   setPrefs: (p: ViewPrefs) => void;
-  connect: (id: string, cred: Credentials, remember: boolean, mode?: '' | 'terminal') => void;
+  connect: (id: string, cred: Credentials, remember: boolean, mode?: '' | 'terminal' | 'view') => void;
   busy: string;
 }
 
@@ -88,34 +89,26 @@ export function Home(p: Props) {
     return () => clearInterval(t);
   }, [p.sig, devices.length]);
 
+  const [watch, setWatch] = useState(false);
   const digits = code.replace(/\D/g, '');
-  const go = (ask = false, mode: '' | 'terminal' = '') => {
+  const go = (ask = false, mode: '' | 'terminal' | 'view' = watch ? 'view' : '') => {
     if (digits.length !== 9) {
       toast('请输入 9 位设备代码', 'err');
       return;
     }
     const known = devices.find((d) => d.id === digits);
-    if (!ask && !pw && !known?.pairing) {
+    if (!ask && !pw && !known?.pairing && !acctIds.has(digits)) {
       toast('请输入验证码，或使用"请求控制"', 'err');
       pwRef.current?.focus();
       return;
     }
     p.connect(digits, ask ? { ask: true } : { password: pw || undefined, pairing: known?.pairing }, remember, mode);
   };
-  // Terminal-only connection from a saved device (pairing) or the form.
-  const termTo = (d: Device) => {
-    if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true, 'terminal');
-    else if (acctIds.has(d.id)) p.connect(d.id, {}, true, 'terminal');
+  const quick = (d: Device, view = watch) => {
+    if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true, view ? 'view' : '');
+    else if (acctIds.has(d.id)) p.connect(d.id, {}, true, view ? 'view' : ''); // same account: no code needed
     else {
-      setCode(fmtId(d.id));
-      toast('输入验证码后点「终端连接」');
-      setTimeout(() => pwRef.current?.focus(), 0);
-    }
-  };
-  const quick = (d: Device) => {
-    if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true);
-    else if (acctIds.has(d.id)) p.connect(d.id, {}, true); // same account: no code needed
-    else {
+      setWatch(view);
       setCode(fmtId(d.id));
       setTimeout(() => pwRef.current?.focus(), 0);
     }
@@ -209,16 +202,24 @@ export function Home(p: Props) {
                 onKeyDown={(e) => e.key === 'Enter' && go()}
               />
             </div>
-            <Check label="记住这台设备，下次免密直连" checked={remember} onChange={setRemember} />
+            <div class="field">
+              <label>连接模式</label>
+              <div class="seg" role="group" aria-label="连接模式">
+                <button type="button" class={!watch ? 'on' : ''} aria-pressed={!watch} onClick={() => setWatch(false)}>远程控制</button>
+                <button type="button" class={watch ? 'on' : ''} aria-pressed={watch} onClick={() => setWatch(true)}>只观看</button>
+              </div>
+            </div>
+            {watch && <div class="small dim">只观看需要被控端 0.5.0 或以上。</div>}
+            {!watch && <Check label="记住这台设备，下次免密直连" checked={remember} onChange={setRemember} />}
             <button class="btn primary lg wide shine" style={{ marginTop: 12 }} disabled={!p.sig || !!p.busy} onClick={() => go()}>
-              <Icon name="link" /> {p.busy || '连接'}
-            </button>
-            <button class="btn wide" style={{ marginTop: 8 }} disabled={!p.sig || !!p.busy} onClick={() => go(false, 'terminal')} title="只打开对方的命令行，不传画面：更省流量，弱网和无显示器的机器也能用">
-              <Icon name="terminal" size="sm" /> 终端连接
+              <Icon name={watch ? 'eye' : 'link'} /> {p.busy || (watch ? '开始观看' : '连接')}
             </button>
             <button class="btn ghost wide" style={{ marginTop: 6 }} disabled={!p.sig || !!p.busy} onClick={() => go(true)}>
-              没有验证码？请求控制（由对方确认）
+              {watch ? '没有验证码？请求观看（由对方确认）' : '没有验证码？请求控制（由对方确认）'}
             </button>
+            {!watch && <details class="connection-extras"><summary>更多连接方式</summary>
+              <button class="btn wide" disabled={!p.sig || !!p.busy} onClick={() => go(false, 'terminal')}><Icon name="terminal" size="sm" />终端连接</button>
+            </details>}
           </section>
           <div style={stagger(1)} class="stack">
             {isLocal() ? <LocalPanel /> : <GetAppPanel />}
@@ -285,8 +286,8 @@ export function Home(p: Props) {
                     >
                       <Icon name={d.fav ? 'star' : 'plus'} size="sm" />
                     </button>
-                    <button class="btn ghost sm icon-only" title="终端连接（只开命令行）" aria-label="终端连接" onClick={() => termTo(d)}>
-                      <Icon name="terminal" size="sm" />
+                    <button class="btn ghost sm icon-only" title="只观看此设备" aria-label="只观看此设备" onClick={() => quick(d, true)}>
+                      <Icon name="eye" size="sm" />
                     </button>
                     <button class="btn ghost sm icon-only" title="删除" aria-label="删除" onClick={() => confirm(`删除 ${d.name || d.id}？`) && setDevices(removeDevice(d.id))}>
                       <Icon name="close" size="sm" />
@@ -331,10 +332,9 @@ function GetAppPanel() {
 }
 
 function LocalPanel() {
-  const [st, setSt] = useState<LocalState | null>(null);
+  const { st, refresh, rotate, rotating, feedback } = useLocalCode();
   const [show, setShow] = useState(false);
   const [req, setReq] = useState<any>(null);
-  const refresh = () => api<LocalState>('state').then(setSt).catch(() => {});
   const copyCode = (e: MouseEvent | KeyboardEvent) => {
     if (!st?.temp) return;
     const el = e.currentTarget as HTMLElement;
@@ -349,7 +349,7 @@ function LocalPanel() {
     const off = events((e) => {
       if (e.type === 'request') setReq(e);
       if (e.type === 'chat') toast(`${e.name}：${e.detail}`);
-      if (e.type === 'session') toast(`${e.name} 正在远程控制本机`, 'ok');
+      if (e.type === 'session') toast(`${e.name} 正在${e.view ? '观看' : '控制'}本机`, 'ok');
       if (e.type === 'session-end') toast(`${e.name} 已断开`);
       refresh();
     });
@@ -358,8 +358,8 @@ function LocalPanel() {
       off();
     };
   }, []);
-  const decide = (accept: boolean) => {
-    api('decide', { session: req.session, accept });
+  const decide = (accept: boolean, view = false) => {
+    api('decide', { session: req.session, accept, view }).catch(() => toast('答复失败，请重新请求', 'err'));
     setReq(null);
   };
   if (!st) return <section class="card dim">读取本机信息…</section>;
@@ -402,7 +402,7 @@ function LocalPanel() {
             onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && copyCode(e as any)}
           >
             {show ? (
-              <Decode text={st.temp} />
+              <span class="mono">{st.temp}</span>
             ) : (
               <span class="masked" aria-label="已隐藏">
                 {Array.from({ length: (st.temp || '').length || 6 }, (_, i) => (
@@ -417,11 +417,12 @@ function LocalPanel() {
           <button class="btn icon-only" title="一键复制验证码" aria-label="复制验证码" onClick={(e) => copyCode(e)}>
             <Icon name="copy" />
           </button>
-          <button class="btn icon-only" title="换一个验证码" onClick={() => api('temp/refresh', {}).then(setSt)}>
+          <button class="btn icon-only" title="换一个验证码" aria-label="换一个验证码" disabled={rotating} onClick={rotate}>
             <Icon name="refresh" />
           </button>
         </div>
       </div>
+      {feedback && <div class="small dim code-feedback" role="status">{feedback}</div>}
       {(!st.perms.screen || !st.perms.input) && (
         <div class="well warn">
           <div style={{ marginBottom: 6 }}>需要系统授权才能被远控</div>
@@ -446,12 +447,12 @@ function LocalPanel() {
       {st.sessions?.length > 0 && (
         <div class="well">
           <div class="small dim" style={{ marginBottom: 6 }}>
-            正在控制本机
+            本机会话
           </div>
           {st.sessions.map((s) => (
             <div key={s.id} class="row between">
               <span>
-                {s.name} <span class="small faint">{s.ip}</span>
+                {s.name} <span class="small dim">{s.view ? '只观看' : '远程控制'}</span> <span class="small faint">{s.ip}</span>
               </span>
               <button class="btn danger sm" onClick={() => api('kick', { session: s.id }).then(refresh)}>
                 断开
@@ -461,14 +462,13 @@ function LocalPanel() {
         </div>
       )}
       {req && (
-        <Modal title="远控请求" onClose={() => decide(false)}>
+        <Modal title={req.view ? '观看请求' : '远控请求'} onClose={() => decide(false)}>
           <p>
-            <b>{req.name || '未知设备'}</b>（{OS_LABEL[req.os] || req.os}，{req.ip}）请求控制本机。
+            <b>{req.name || '未知设备'}</b>（{OS_LABEL[req.os] || req.os}，{req.ip}）请求{req.view ? '观看' : '控制'}本机。
           </p>
-          <div class="row">
-            <button class="btn primary grow" onClick={() => decide(true)}>
-              允许
-            </button>
+          <div class="row wrap">
+            <button class={`btn grow ${req.view ? 'primary' : ''}`} onClick={() => decide(true, true)}>只允许观看</button>
+            {!req.view && <button class="btn primary grow" onClick={() => decide(true)}>允许控制</button>}
             <button class="btn danger grow" onClick={() => decide(false)}>
               拒绝
             </button>
@@ -579,6 +579,7 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
                 <option value="24h">每天</option>
               </select>
             </div>
+            <Check label="新连接仅允许观看" checked={!!host.settings.watchOnly} onChange={v => hostSet({ watchOnly: v }).catch(() => toast('设置保存失败', 'err'))} />
             <Check label="允许免密请求控制（需本机确认）" checked={host.settings.allowAsk} onChange={(v) => hostSet({ allowAsk: v })} />
             <Check label="允许文件传输" checked={host.settings.allowFiles} onChange={(v) => hostSet({ allowFiles: v })} />
             <Check label="允许剪贴板同步" checked={host.settings.allowClipboard} onChange={(v) => hostSet({ allowClipboard: v })} />

@@ -109,7 +109,7 @@ export class Signal {
           continue;
         }
         sockets.push(ws);
-        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: '0.4.1' }));
+        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: '0.5.0' }));
         ws.onmessage = (ev) => {
           let m: any;
           try {
@@ -188,30 +188,42 @@ export class Signal {
 
 // ---- relay ranking: time a TURN allocation per region (≈ 2 RTT) and keep the best.
 
-const RELAY_CACHE = 'wpr.relayRank';
+const RELAY_CACHE = 'wpr.relayRank.v2';
 const probesByRegion = new Map<string, Promise<{relay:string; ms:number}[]>>();
 
-export async function rankRelays(ice: IceServerX[], timeoutMs = 2500): Promise<{ relay: string; ms: number }[]> {
+export async function rankRelays(ice: IceServerX[], timeoutMs = 1800, fresh = false): Promise<{ relay: string; ms: number }[]> {
   const key = JSON.stringify(ice.map(s => [s.relay, s.urls]));
   const running = probesByRegion.get(key);
   if (running) return running;
   try {
     const c = JSON.parse(sessionStorage.getItem(RELAY_CACHE) || 'null');
-    if (c && Date.now() - c.at < 10 * 60_000 && c.key === key) return c.rank;
+    if (!fresh && c && Date.now() - c.at < 2 * 60_000 && c.key === key) return c.rank;
   } catch {}
-  const probes = ice.slice(0, 8).map(async srv => {
-    const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls]).filter(u => /^turns?:/i.test(u));
-    let ms = 1e9;
-    if (urls.length) {
-      try { ms = await probeTurn([{ urls, username: srv.username, credential: srv.credential }], timeoutMs); } catch {}
+  const result = (async () => {
+    const abort = new AbortController();
+    const hits: { relay: string; ms: number }[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let endWindow!: () => void;
+    const windowClosed = new Promise<void>(ok => { endWindow = ok; });
+    const all = ice.slice(0, 8).map(async srv => {
+      const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls]).filter(u => /^turns?:/i.test(u));
+      if (!urls.length || !srv.relay) return;
+      try {
+        const ms = await probeTurn([{urls, username:srv.username, credential:srv.credential}], timeoutMs, abort.signal);
+        hits.push({relay:srv.relay, ms});
+        if (hits.length === 1) timer = setTimeout(endWindow, Math.max(50, Math.min(140, ms / 2)));
+        if (hits.length >= 2) endWindow();
+      } catch {}
+    });
+    await Promise.race([Promise.all(all), windowClosed]);
+    clearTimeout(timer);
+    abort.abort();
+    const rank = hits.sort((a,b) => a.ms-b.ms);
+    if (rank.length) {
+      try { sessionStorage.setItem(RELAY_CACHE, JSON.stringify({at: Date.now(), key, rank})); } catch {}
     }
-    return { relay: srv.relay || '', ms };
-  });
-  const result = Promise.all(probes).then(entries => {
-    const rank = entries.sort((a,b) => a.ms-b.ms);
-    try { sessionStorage.setItem(RELAY_CACHE, JSON.stringify({at: Date.now(), key, rank})); } catch {}
     return rank;
-  }).finally(() => probesByRegion.delete(key));
+  })().finally(() => probesByRegion.delete(key));
   probesByRegion.set(key, result);
   return result;
 }
@@ -220,7 +232,11 @@ export async function rankRelays(ice: IceServerX[], timeoutMs = 2500): Promise<{
 export function pickIce(ice: IceServerX[], rank: { relay: string; ms: number }[]): RTCIceServer[] {
   const best = new Set(rank.filter((r) => r.ms < 1e9).slice(0, 2).map((r) => r.relay));
   const out: RTCIceServer[] = [];
-  for (const s of ice) {
+  const ordered = [...ice].sort((a,b) => {
+    const time = (s: IceServerX) => rank.find(r => r.relay === s.relay)?.ms ?? Infinity;
+    return time(a)-time(b);
+  });
+  for (const s of ordered) {
     const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
     const stun = urls.filter((u) => u.startsWith('stun:'));
     if (best.size === 0 || best.has(s.relay || '')) {

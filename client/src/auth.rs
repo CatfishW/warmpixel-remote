@@ -128,6 +128,17 @@ impl Handshake {
         })
     }
 
+    /// Bind the requested permission to the password exchange before creating shares.
+    pub fn restrict_to_view(&mut self) -> Result<(), String> {
+        if self.confirmed || !self.pending.is_empty() {
+            return Err("会话验证已开始".into());
+        }
+        if !self.channel.ends_with(b"|view") {
+            self.channel.extend_from_slice(b"|view");
+        }
+        Ok(())
+    }
+
     #[wasm_bindgen(getter)]
     pub fn id(&self) -> String {
         self.sid.iter().map(|v| format!("{v:02x}")).collect()
@@ -268,5 +279,23 @@ mod tests {
         assert!(
             fingerprint(&format!("{media}{line}{media}{}", line.replace("FF", "00"))).is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    #[test]
+    fn view_permission_is_part_of_the_handshake_domain() {
+        let mut view = Handshake::new("123456789").unwrap();
+        view.restrict_to_view().unwrap();
+        assert_eq!(view.channel, b"wpr1|123456789|view");
+        let basis = hash(b"WPR-CPACE-v1", &[b"sample", &view.channel, &view.sid]);
+        assert_ne!(
+            basis,
+            hash(b"WPR-CPACE-v1", &[b"sample", b"wpr1|123456789", &view.sid])
+        );
+        view.add("temp", "sample").unwrap();
+        assert!(view.restrict_to_view().is_err());
     }
 }

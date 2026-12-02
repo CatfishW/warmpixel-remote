@@ -114,7 +114,11 @@ func main() {
 				}
 			case "request":
 				log.Printf("connection request from %q (%s, %s) — accept it in the UI", e.Name, e.OS, e.IP)
-				platformNotify("远控请求", e.Name+" 请求控制本机")
+				if e.View {
+					platformNotify("观看请求", e.Name+" 请求观看本机")
+				} else {
+					platformNotify("远控请求", e.Name+" 请求控制本机")
+				}
 			case "session":
 				log.Printf("controlled by %q (%s) via %s", e.Name, e.IP, e.Detail)
 				platformSessions(len(a.Sessions()), true)

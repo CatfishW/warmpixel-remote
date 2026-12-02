@@ -448,3 +448,13 @@
 /* Remote picture is always SDR: never let an HDR-tagged stream or EDR headroom
    push it brighter than the rest of the screen on XDR/HDR displays. */
 video { dynamic-range-limit: standard; }
+
+.connection-extras { margin-top: 10px; color: var(--ink-2); font-size: 14px; }
+.connection-extras > button { margin-top: 8px; }
+.code-feedback { margin: 0 0 12px; }
+.watch-badge { position: absolute; left: 14px; bottom: 16px; z-index: 20; background: var(--night-2); color: var(--cream); pointer-events: none; padding: 4px 10px; }
+.video-surface { position:absolute; inset:0; overflow:hidden; }
+.video-canvas { width:100%; height:100%; display:grid; place-items:center; }
+.video-canvas > video { display:block; width:100%; height:100%; pointer-events:none; dynamic-range-limit:standard; }
+.video-surface.native-pixels { overflow:auto; overscroll-behavior:contain; }
+.native-pixels .video-canvas { width:max-content; height:max-content; min-width:100%; min-height:100%; }

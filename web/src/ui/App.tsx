@@ -4,6 +4,7 @@ import { Home } from './Home.tsx';
 import { SessionView } from './SessionView.tsx';
 import { TerminalView } from './TerminalView.tsx';
 import { Toasts, toast } from './common.tsx';
+import { videoRequest } from '../net/video-settings.ts';
 import { Signal } from '../net/signal.ts';
 import { RemoteSession, Credentials, localCaps, platformName } from '../net/session.ts';
 import { fmtId, loadDevices, loadPrefs, upsertDevice, ViewPrefs } from '../store.ts';
@@ -30,8 +31,8 @@ export function App() {
   const [cx, setCx] = useState<ConnectState | null>(null);
   const [outro, setOutro] = useState(0);
   const pending = useRef<RemoteSession | null>(null);
-  const sessMode = useRef<'' | 'terminal'>('');
-  const lastArgs = useRef<[string, Credentials, boolean, ('' | 'terminal')?] | null>(null);
+  const sessMode = useRef<'' | 'terminal' | 'view'>('');
+  const lastArgs = useRef<[string, Credentials, boolean, ('' | 'terminal' | 'view')?] | null>(null);
   const tries = useRef(0);
   const generation = useRef(0);
   const recoveryTimer = useRef(0);
@@ -72,13 +73,13 @@ export function App() {
     };
   }, []);
 
-  const connect = async (id: string, cred: Credentials, remember: boolean, mode: '' | 'terminal' = '', recovering = false) => {
+  const connect = async (id: string, cred: Credentials, remember: boolean, mode: '' | 'terminal' | 'view' = '', recovering = false, route: 'normal' | 'fresh' | 'all' = 'normal') => {
     const signal = sigRef.current;
     if (!signal) return;
     clearTimeout(recoveryTimer.current);
     const attempt = ++generation.current;
     lastArgs.current = [id, cred, remember, mode];
-    const s = new RemoteSession(id, signal);
+    const s = new RemoteSession(id, signal, mode === 'view');
     pending.current = s;
     const known = loadDevices().find((d) => d.id === id.replace(/\D/g, ''));
     const base = { id: fmtId(id), name: known?.note || known?.name || undefined, os: known?.os, tries: tries.current };
@@ -86,10 +87,13 @@ export function App() {
     let live = false; // the session is on screen
     setCx({ ...base, stage: 'connecting', label: STAGE.connecting });
     const caps = await localCaps();
-    caps.mode = mode;
+    caps.mode = mode === 'view' ? '' : mode;
+    caps.allRegions = route === 'all'; caps.freshRoute = route === 'fresh';
+    if (mode === 'view') { caps.view = true; caps.viewAuth = true; }
     if (pending.current !== s) return; // cancelled while probing codecs
     s.displayHz = caps.fps;
-    caps.fps = prefs.fps || s.displayHz;
+    const initial = videoRequest(prefs, s.displayHz, innerWidth, innerHeight, devicePixelRatio, caps.touch, mode === 'view');
+    Object.assign(caps, { w: initial.w, h: initial.h, fps: initial.fps, kbps: initial.maxKbps });
     if (prefs.codec !== 'auto') caps.codecs = [prefs.codec, 'H264'];
     s.addEventListener('state', (e: any) => {
       const st = e.detail as string;
@@ -117,7 +121,7 @@ export function App() {
           if (sigRef.current?.ws?.readyState === WebSocket.OPEN) {
             const paired = loadDevices().find(d => d.id === s.hostId)?.pairing;
             tries.current++;
-            void connect(id, paired ? { pairing: paired } : cred, remember, mode, true);
+            void connect(id, paired ? { pairing: paired } : cred, remember, s.viewOnly ? 'view' : mode, true, 'all');
           } else if (performance.now() < deadline) {
             recoveryTimer.current = window.setTimeout(resume, 500);
           } else { setBusy(''); fail('信令尚未恢复，可以重试'); }
@@ -137,7 +141,7 @@ export function App() {
       }
     });
     s.addEventListener('hello', () => {
-      if (remember && s.hello?.caps?.pair && !cred.pairing) s.ctl({ t: 'pair', name: prefs.name });
+      if (!s.viewOnly && remember && s.hello?.caps?.pair && !cred.pairing) s.ctl({ t: 'pair', name: prefs.name });
     });
     setBusy('连接中…');
     s.start(cred, prefs.name, caps).catch((err) => {
@@ -159,7 +163,19 @@ export function App() {
   };
   const retry = () => {
     tries.current++;
-    if (lastArgs.current) connect(...lastArgs.current);
+    if (lastArgs.current) {
+      const [id, cred, remember, mode] = lastArgs.current;
+      void connect(id, cred, remember, mode, false, 'all');
+    }
+  };
+
+  const reselect = () => {
+    if (!sess || !lastArgs.current || !sigRef.current?.ws) { toast('信令正在恢复，请稍后重试', 'err'); return; }
+    const [id, cred, remember, mode] = lastArgs.current;
+    const nextMode = sess.viewOnly ? 'view' : mode;
+    const pair = loadDevices().find(d => d.id === sess.hostId)?.pairing;
+    sess.close(); setSess(null);
+    void connect(id, pair && !cred.ask ? {pairing:pair} : cred, remember, nextMode, false, 'fresh');
   };
 
   const leave = () => {
@@ -178,7 +194,7 @@ export function App() {
         sessMode.current === 'terminal' ? (
           <TerminalView s={sess} onLeave={leave} />
         ) : (
-          <SessionView s={sess} prefs={prefs} setPrefs={setPrefs} onLeave={leave} />
+          <SessionView onReselect={reselect} s={sess} prefs={prefs} setPrefs={setPrefs} onLeave={leave} />
         )
       ) : (
         <Home sig={sig} sigError={sigErr} prefs={prefs} setPrefs={setPrefs} connect={connect} busy={busy} />

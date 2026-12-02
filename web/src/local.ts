@@ -22,18 +22,20 @@ export async function api<T = any>(path: string, body?: any): Promise<T> {
     headers: { 'X-WPR-Token': token, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(await r.text());
+  if (r.status === 401 || r.status === 403) throw new Error('本机窗口授权已过期，请从客户端重新打开窗口');
+  if (!r.ok) throw new Error((await r.text()).trim() || '本机操作失败');
   return r.json();
 }
 
 export interface LocalState {
   id: string;
   temp: string;
+  tempRevision?: number;
   online: boolean;
   server: string;
   name: string;
   hasPerm: boolean;
-  sessions: { id: string; name: string; os: string; ip: string; auth: string; since: number; video: any }[];
+  sessions: { view?: boolean; id: string; name: string; os: string; ip: string; auth: string; since: number; video: any }[];
   pairings: { id: string; name: string; created: number; lastUsed: number }[];
   perms: { screen: boolean; input: boolean };
   settings: Record<string, any>;

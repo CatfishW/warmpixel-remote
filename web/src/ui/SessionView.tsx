@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'preact/hooks';
 import { RemoteSession, platformName } from '../net/session.ts';
+import { videoRequest } from '../net/video-settings.ts';
 import * as P from '../input/proto.ts';
 import { Icon } from './icons.tsx';
 import { toast } from './common.tsx';
@@ -20,7 +21,7 @@ type PanelId = 'display' | 'keys' | 'files' | 'term' | 'chat' | 'power' | 'more'
 
 const isMacClient = platformName() === 'macos';
 
-export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession; prefs: ViewPrefs; setPrefs: (p: ViewPrefs) => void; onLeave: () => void }) {
+export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onReselect: () => void; s: RemoteSession; prefs: ViewPrefs; setPrefs: (p: ViewPrefs) => void; onLeave: () => void }) {
   const wrap = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const curImg = useRef<HTMLImageElement>(null);
@@ -29,6 +30,8 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
   const [locked, setLocked] = useState(false);
   const [needTap, setNeedTap] = useState(false);
   const [hello, setHello] = useState<any>(s.hello);
+  const viewing = s.viewOnly;
+  const interactive = !!hello && !viewing;
   const [stats, setStats] = useState<any>({});
   const [showStats, setShowStats] = useState(prefs.stats);
   const [privacy, setPrivacy] = useState(false);
@@ -64,9 +67,12 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
     let id = 0;
     let n = 0;
     const cb = (_now: number, meta: any) => {
-      if (++n % 30 === 0 && meta.receiveTime && meta.expectedDisplayTime) {
+      if ((++n === 1 || n % 15 === 0) && meta.receiveTime && meta.expectedDisplayTime) {
         (s.stats as any).recvToDisplayMs = Math.round((meta.expectedDisplayTime - meta.receiveTime) * 10) / 10;
-        if (meta.captureTime) (s.stats as any).captureToDisplayMs = Math.round(meta.expectedDisplayTime - meta.captureTime);
+        if (meta.captureTime > 0 && meta.expectedDisplayTime >= meta.captureTime) {
+          (s.stats as any).captureToDisplayMs = Math.round(meta.expectedDisplayTime - meta.captureTime);
+          s.captureSampleAt = performance.now();
+        }
       }
       id = v.requestVideoFrameCallback(cb);
     };
@@ -78,16 +84,15 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
   const measure = useCallback(() => {
     const v = video.current;
     if (!v) return;
+    if (prefs.scale === '1:1' && v.videoWidth) {
+      const dpr = window.devicePixelRatio || 1;
+      v.style.width = v.videoWidth / dpr + 'px';
+      v.style.height = v.videoHeight / dpr + 'px';
+    } else { v.style.width = '100%'; v.style.height = '100%'; }
     const r = v.getBoundingClientRect();
     const vw = v.videoWidth || 16, vh = v.videoHeight || 9;
     if (prefs.scale === 'fill') {
       geom.current = { x: r.left, y: r.top, w: r.width, h: r.height };
-      return;
-    }
-    if (prefs.scale === '1:1') {
-      const dpr = window.devicePixelRatio || 1;
-      const w = vw / dpr, h = vh / dpr;
-      geom.current = { x: r.left + (r.width - w) / 2, y: r.top + (r.height - h) / 2, w, h };
       return;
     }
     const k = Math.min(r.width / vw, r.height / vh);
@@ -97,35 +102,23 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
     measure();
     const v = video.current!;
     v.addEventListener('resize', measure);
+    const surface = v.parentElement?.parentElement;
+    surface?.addEventListener('scroll', measure, { passive: true });
     window.addEventListener('resize', measure);
     return () => {
       v.removeEventListener('resize', measure);
+      surface?.removeEventListener('scroll', measure);
       window.removeEventListener('resize', measure);
     };
   }, [measure]);
 
   // Ask the host for a stream sized to this viewport.
   const requestVideo = useCallback(() => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const q = { smooth: 1280, hd: 1920, ultra: 2560, uhd: 3840, original: 99999, auto: 0 }[prefs.quality];
-    let w = Math.round(window.innerWidth * dpr), h = Math.round(window.innerHeight * dpr);
-    if (touch) {
-      // phones: stream at a size that stays sharp when zoomed in
-      w = Math.max(w, h) * 1.6;
-      h = w;
-    }
-    if (q && q < 99999) {
-      w = Math.min(w, q);
-      h = Math.min(h, q);
-    }
-    if (prefs.quality === 'original') {
-      w = 0;
-      h = 0;
-    }
-    const kb = prefs.maxKbps || { smooth: 8000, hd: 24000, ultra: 45000, uhd: 90000, original: 150000, auto: 0 }[prefs.quality];
-    lastReq.current = [w, h];
-    s.setVideo({ w, h, fps: prefs.fps || s.displayHz, maxKbps: kb || 0, cursor: prefs.cursor }, prefs.quality === 'auto');
-  }, [prefs.quality, prefs.fps, prefs.maxKbps, prefs.cursor]);
+    const v = videoRequest(prefs, s.displayHz, innerWidth, innerHeight, devicePixelRatio, touch, viewing);
+    lastReq.current = [innerWidth, innerHeight];
+    s.setVideo(v, prefs.quality === 'auto', prefs.quality === 'text');
+
+  }, [s, prefs.quality, prefs.fps, prefs.maxKbps, prefs.cursor, touch, viewing]);
 
   // Follow the window: resizing or entering full screen asks the host for a stream
   // that matches the new size (debounced; only for real changes, since the host
@@ -137,9 +130,8 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
     const onResize = () => {
       clearTimeout(t);
       t = window.setTimeout(() => {
-        if (!s.hello || prefs.quality === 'original') return;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = window.innerWidth * dpr, h = window.innerHeight * dpr;
+        if (!s.hello || prefs.quality === 'original' || prefs.quality === 'text') return;
+        const w = window.innerWidth, h = window.innerHeight;
         const [lw, lh] = lastReq.current;
         if (!lw || Math.abs(w - lw) / lw > 0.08 || Math.abs(h - lh) / lh > 0.08) requestVideo();
       }, 450);
@@ -183,7 +175,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
         placeCursor(g.x + p.x * g.w, g.y + p.y * g.h, p.visible && p.inside);
       }),
       on('clip', (m) => {
-        if (!prefs.clipboard) return;
+        if (s.viewOnly || !prefs.clipboard) return;
         if (m.text != null) {
           lastClip.current = m.text;
           navigator.clipboard?.writeText(m.text).catch(() => {});
@@ -223,7 +215,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
   // ---- clipboard (controller -> host): push when we regain focus
   const lastClip = useRef('');
   const pushClipboard = useCallback(async () => {
-    if (!prefs.clipboard || !navigator.clipboard?.readText) return;
+    if (!s.hello || s.viewOnly || !prefs.clipboard || !navigator.clipboard?.readText) return;
     try {
       const t = await navigator.clipboard.readText();
       if (t && t !== lastClip.current) {
@@ -231,11 +223,13 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
         s.ctl({ t: 'clip', text: t });
       }
     } catch {}
-  }, [prefs.clipboard]);
+  }, [s, prefs.clipboard]);
   useEffect(() => {
     const f = () => pushClipboard();
+    const resume = () => { if (!document.hidden) s.refreshPicture(); };
+    document.addEventListener('visibilitychange', resume);
     window.addEventListener('focus', f);
-    return () => window.removeEventListener('focus', f);
+    return () => { window.removeEventListener('focus', f); document.removeEventListener('visibilitychange', resume); };
   }, [pushClipboard]);
 
   // ---- local cursor
@@ -253,7 +247,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
 
   // ---- desktop mouse / keyboard
   useEffect(() => {
-    if (touch) return;
+    if (touch || !interactive) return;
     const el = wrap.current!;
     const norm = (e: { clientX: number; clientY: number }): [number, number] | null => {
       const g = geom.current;
@@ -261,7 +255,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
       if (nx < 0 || ny < 0 || nx > 1 || ny > 1) return null;
       return [nx, ny];
     };
-    const isUI = (t: EventTarget | null) => !!(t as HTMLElement)?.closest?.('.ui-layer');
+    const isUI = (t: EventTarget | null) => !!(t as HTMLElement)?.closest?.('.ui-layer') || !!(t as HTMLElement)?.matches?.('.native-pixels');
     const move = (e: PointerEvent) => {
       if (isUI(e.target) && !document.pointerLockElement) return;
       if (document.pointerLockElement) {
@@ -353,7 +347,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
       window.removeEventListener('blur', blur);
       document.removeEventListener('pointerlockchange', lockChange);
     };
-  }, [s, panel, prefs, hello, locked]);
+  }, [s, panel, prefs, hello, locked, interactive]);
 
   const revealBar = (y: number) => {
     if (y < 14) {
@@ -403,13 +397,13 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
 
   const slots: { id: PanelId | 'full' | 'game' | 'leave' | 'sep'; icon: string; label: string; hidden?: boolean }[] = [
     { id: 'display', icon: 'monitor', label: '画面与画质' },
-    { id: 'keys', icon: 'keyboard', label: '快捷键 / 输入文字' },
-    { id: 'game', icon: 'mouse', label: locked ? '退出游戏鼠标 (Esc)' : '游戏鼠标', hidden: touch },
+    { id: 'keys', icon: 'keyboard', label: '快捷键 / 输入文字', hidden: !interactive },
+    { id: 'game', icon: 'mouse', label: locked ? '退出游戏鼠标 (Esc)' : '游戏鼠标', hidden: touch || !interactive },
     { id: 'sep', icon: '', label: '' },
-    { id: 'files', icon: 'folder', label: '文件传输', hidden: !hello?.caps?.files },
-    { id: 'term', icon: 'terminal', label: '远程终端', hidden: !hello?.caps?.terminal },
-    { id: 'chat', icon: 'chat', label: '消息' },
-    { id: 'power', icon: 'shield', label: '隐私屏 / 电源' },
+    { id: 'files', icon: 'folder', label: '文件传输', hidden: !interactive || !hello?.caps?.files },
+    { id: 'term', icon: 'terminal', label: '远程终端', hidden: !interactive || !hello?.caps?.terminal },
+    { id: 'chat', icon: 'chat', label: '消息', hidden: !interactive },
+    { id: 'power', icon: 'shield', label: '隐私屏 / 电源', hidden: !interactive },
     { id: 'more', icon: 'chart', label: '截图 · 录制 · 性能' },
     { id: 'sep', icon: '', label: '' },
     { id: 'full', icon: 'full', label: '全屏' },
@@ -423,16 +417,15 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
   };
 
   return (
-    <div class="session" ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', cursor: touch || prefs.cursor === 'embed' ? 'default' : 'none', touchAction: 'none' }}>
-      <video
-        ref={video}
-        playsInline
-        autoPlay
-        disablePictureInPicture
-        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: prefs.scale === 'fill' ? 'fill' : prefs.scale === '1:1' ? 'none' : 'contain', pointerEvents: 'none' }}
-      />
+    <div class="session" onPointerMove={viewing ? e => revealBar(e.clientY) : undefined} ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', cursor: !interactive || touch || prefs.cursor === 'embed' ? 'default' : 'none', touchAction: viewing ? 'auto' : 'none' }}>
+      <div class={`video-surface ${prefs.scale === '1:1' ? 'native-pixels' : ''}`}><div class="video-canvas">
+        <video ref={video} playsInline autoPlay disablePictureInPicture
+          style={{ objectFit: prefs.scale === 'fill' ? 'fill' : 'contain',
+            filter: prefs.brightness !== 100 ? `brightness(${Math.max(50, Math.min(120, prefs.brightness || 100))}%)` : undefined }} />
+      </div></div>
+      {viewing && <span class="watch-badge" role="status"><Icon name="eye" size="sm" /> 只观看</span>}
       <img ref={curImg} alt="" style={{ position: 'fixed', left: 0, top: 0, display: 'none', pointerEvents: 'none', zIndex: 5, willChange: 'transform' }} />
-      {touch && <TouchLayer s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
+      {touch && interactive && <TouchLayer s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
       {showStats && <StatsOverlay s={s} stats={stats} hello={hello} />}
       {needTap && (
         <button class="btn accent ui-layer attn" style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 30 }} onClick={() => (video.current!.muted = false, video.current!.play(), setNeedTap(false))}>
@@ -448,13 +441,13 @@ export function SessionView({ s, prefs, setPrefs, onLeave }: { s: RemoteSession;
       )}
       {shownPanel && (
         <div class={`ui-layer pop-wrap ${panelLeaving ? 'fold' : ''}`} key={shownPanel} style={{ position: 'fixed', left: '50%', top: 72, transform: 'translateX(-50%)', zIndex: 40, width: shownPanel === 'term' || shownPanel === 'files' ? 'min(900px, 96vw)' : 'min(520px, 96vw)', maxHeight: 'calc(100vh - 90px)', display: 'flex' }}>
-          {shownPanel === 'display' && <DisplayPanel s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
+          {shownPanel === 'display' && <DisplayPanel onReselect={onReselect} s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
           {shownPanel === 'keys' && <KeysPanel s={s} />}
           {shownPanel === 'files' && <FilesPanel s={s} />}
           {shownPanel === 'term' && <TermPanel s={s} />}
           {shownPanel === 'chat' && <ChatPanel s={s} />}
           {shownPanel === 'power' && <PowerPanel s={s} privacy={privacy} block={blockInput} caps={hello?.caps || {}} />}
-          {shownPanel === 'more' && <MorePanel s={s} video={video} showStats={showStats} setShowStats={setShowStats} canPair={!!hello?.caps?.pair} />}
+          {shownPanel === 'more' && <MorePanel s={s} video={video} showStats={showStats} setShowStats={setShowStats} canPair={interactive && !!hello?.caps?.pair} />}
         </div>
       )}
       <div

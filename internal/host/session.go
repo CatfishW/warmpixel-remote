@@ -86,22 +86,26 @@ type Session struct {
 	bweCh chan cc.BandwidthEstimator
 	bwe   cc.BandwidthEstimator
 
-	mu        sync.Mutex
-	startMu   sync.Mutex
-	video     *native.Video
-	vs        videoState
-	displays  []native.Display
-	payloader rtp.Payloader
-	seq       uint16
-	pdID      uint8
-	actID     uint8
-	lastKey   time.Time
-	remoteSet bool
-	pendICE   []webrtc.ICECandidateInit
+	mu              sync.Mutex
+	startMu         sync.Mutex
+	video           *native.Video
+	vs              videoState
+	displays        []native.Display
+	payloader       rtp.Payloader
+	seq             uint16
+	pdID            uint8
+	actID           uint8
+	lastKey         time.Time
+	lastRecovery    time.Time
+	recoveryPending atomic.Bool
+	encoderFrames   atomic.Uint64
+	remoteSet       bool
+	pendICE         []webrtc.ICECandidateInit
 
 	connected atomic.Bool
 	// congestion signals: measured send rate (statsLoop) and receiver-reported loss
 	sentKbps     atomic.Int64
+	lastSentFPS  atomic.Int64
 	lossPermille atomic.Int64
 	lossAt       atomic.Int64
 	// post-motion sharpening: see sharpenLoop
@@ -222,7 +226,11 @@ func (s *Session) initialVideo() videoState {
 	if max <= 0 {
 		max = autoKbps(w, h, fps)
 	}
-	return videoState{Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, 12000), Cursor: "local"}
+	cursor := "local"
+	if s.caps.View {
+		cursor = "embed"
+	}
+	return videoState{Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, 12000), Cursor: cursor}
 }
 
 func (s *Session) buildAPI() error {
@@ -321,6 +329,9 @@ func (s *Session) start() error {
 	}
 	if s.closed.Load() {
 		return errors.New("session closed")
+	}
+	if route.Name == "" && !s.caps.AllRegions {
+		route.Servers = s.a.systemRoutes.Select(ctx, route.Servers, s.caps.FreshRoute)
 	}
 	s.relayName, s.relayFallback = route.Name, route.UsedFallback
 	pc, err := s.api.NewPeerConnection(webrtc.Configuration{ICEServers: route.Servers, ICETransportPolicy: route.Policy, BundlePolicy: webrtc.BundlePolicyMaxBundle})
@@ -541,11 +552,11 @@ func (s *Session) startVideo() error {
 		return fmt.Errorf("capture: %w", err)
 	}
 	log.Printf("session %s: capture running", s.id[:8])
-	v.OnStop = func(reason string) { s.captureDied(v, reason) }
 	s.mu.Lock()
 	s.video = v
 	s.vs.Codec = strings.TrimPrefix(s.mime, "video/")
 	s.mu.Unlock()
+	v.SetStopHandler(func(reason string) { s.captureDied(v, reason) })
 	// If the peer connected while capture was still starting, the keyframe request
 	// made on connect found no encoder — ask again now (static screens send nothing otherwise).
 	if s.connected.Load() {
@@ -567,6 +578,43 @@ func (s *Session) requestKeyframe(force bool) {
 	if v != nil {
 		v.Keyframe()
 	}
+}
+
+// If even a forced refresh produces no encoded output, restart that capture
+// generation once. A slow socket or a quiet-but-healthy encoder requires no reset.
+func (s *Session) recoverVideo() {
+	if s.noMedia() || !s.connected.Load() || s.closed.Load() || !s.recoveryPending.CompareAndSwap(false, true) {
+		return
+	}
+	s.mu.Lock()
+	v := s.video
+	s.mu.Unlock()
+	before := s.encoderFrames.Load()
+	s.requestKeyframe(false)
+	go func() {
+		defer s.recoveryPending.Store(false)
+		select {
+		case <-s.done:
+			return
+		case <-time.After(2 * time.Second):
+		}
+		if s.encoderFrames.Load() != before || s.closed.Load() {
+			return
+		}
+		s.mu.Lock()
+		retry := s.video == v && time.Since(s.lastRecovery) >= 25*time.Second
+		if retry {
+			s.lastRecovery = time.Now()
+		}
+		s.mu.Unlock()
+		if retry {
+			if err := s.startVideo(); err != nil {
+				s.sendCtl(map[string]any{"t": "notice", "text": "画面采集暂未恢复，请检查被控端显示器状态"})
+				return
+			}
+			s.requestKeyframe(false)
+		}
+	}()
 }
 
 func (s *Session) readVideoRTCP() {
@@ -605,7 +653,7 @@ func (s *Session) onBWE(bps int) {
 		target = s.vs.MaxKbps
 	}
 	loss := s.recentLoss()
-	if target < s.vs.Kbps && loss < 20 && s.sentKbps.Load()*10 < int64(s.vs.Kbps)*6 {
+	if target < s.vs.Kbps && loss < 20 && s.lastSentFPS.Load() < 4 && s.sentKbps.Load()*10 < int64(s.vs.Kbps)*6 {
 		// Application-limited: a quiet desktop sends far below the target, and GCC
 		// then caps its estimate near what it saw. That is not congestion — keep
 		// the current bitrate so the next burst of motion is not starved.
@@ -641,6 +689,7 @@ func (s *Session) onFrame(data []byte, key bool, capUs int64, encUs int32) {
 	if !s.connected.Load() || s.closed.Load() {
 		return
 	}
+	s.encoderFrames.Add(1)
 	request, drops := s.frameQueue.offer(data, key, capUs, encUs)
 	s.stQueueDrops.Add(int64(drops))
 	if request {
@@ -848,6 +897,9 @@ func (s *Session) wireChannels() {
 		dc.OnOpen(func() { s.onCtlOpen() })
 		dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onCtl(m.Data) })
 	}
+	if s.caps.View {
+		return
+	}
 	if dc := s.dc[dcIn]; dc != nil {
 		dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onInput(m.Data) })
 	}
@@ -870,20 +922,25 @@ func (s *Session) onCtlOpen() {
 	st := s.a.Cfg.Get()
 	host := map[string]any{"name": st.Name, "os": hostOS(), "ver": Version, "id": st.DeviceID}
 	caps := map[string]bool{
-		"audio": s.atrack != nil, "files": st.AllowFiles, "clipboard": st.AllowClipboard, "terminal": st.AllowTerminal && termSupported,
+		"audio": s.atrack != nil, "files": st.AllowFiles && !s.caps.View, "clipboard": st.AllowClipboard && !s.caps.View, "terminal": st.AllowTerminal && termSupported && !s.caps.View,
 		"tunnel": !st.DisableTunnel && !s.caps.View && s.kind != "ask",
-		"power":  st.AllowPower && !s.caps.View, "privacy": !s.caps.View, "block": !s.caps.View, "pair": s.kind != "ask", "viewOnly": s.caps.View,
+		"power":  st.AllowPower && !s.caps.View, "privacy": !s.caps.View, "block": !s.caps.View, "pair": s.kind != "ask" && !s.caps.View, "viewOnly": s.caps.View, "enforcedView": true, "videoRecovery": true,
 	}
-	s.sendCtl(map[string]any{"t": "hello", "host": host, "displays": s.displays, "caps": caps, "auth": strings.SplitN(s.kind, ":", 2)[0]})
+	s.mu.Lock()
+	displays := append([]native.Display(nil), s.displays...)
+	s.mu.Unlock()
+	s.sendCtl(map[string]any{"t": "hello", "host": host, "displays": displays, "caps": caps, "auth": strings.SplitN(s.kind, ":", 2)[0]})
 	if s.noMedia() {
 		return
 	}
 	s.sendVState()
-	s.startCursor()
+	if !s.caps.View {
+		s.startCursor()
+	}
 	if st.AllowAudio {
 		s.startAudio()
 	}
-	if st.AllowClipboard {
+	if st.AllowClipboard && !s.caps.View {
 		go s.clipLoop()
 	}
 }
@@ -902,9 +959,20 @@ type ctlMsg struct {
 	Raw    json.RawMessage `json:"-"`
 }
 
+func allowedInView(t string) bool {
+	switch t {
+	case "ping", "video", "audio", "kf", "recover-video", "bye":
+		return true
+	}
+	return false
+}
+
 func (s *Session) onCtl(data []byte) {
 	var m ctlMsg
 	if json.Unmarshal(data, &m) != nil {
+		return
+	}
+	if s.closed.Load() || (s.caps.View && !allowedInView(m.T)) {
 		return
 	}
 	st := s.a.Cfg.Get()
@@ -912,7 +980,9 @@ func (s *Session) onCtl(data []byte) {
 	case "ping":
 		s.sendCtl(map[string]any{"t": "pong", "t0": m.T0, "th": float64(time.Now().UnixMicro()) / 1000})
 	case "kf":
-		s.requestKeyframe(true)
+		s.requestKeyframe(false)
+	case "recover-video":
+		s.recoverVideo()
 	case "video":
 		if m.Video == nil {
 			return
@@ -1008,6 +1078,9 @@ func (s *Session) applyVideo(req videoState) {
 		max = 500000
 	}
 	cursor := req.Cursor
+	if s.caps.View {
+		cursor = "embed"
+	}
 	if cursor != "embed" {
 		cursor = "local"
 	}
@@ -1074,6 +1147,7 @@ func (s *Session) statsLoop() {
 		case <-t.C:
 		}
 		f := s.stFrames.Swap(0)
+		s.lastSentFPS.Store(f)
 		b := s.stBytes.Swap(0)
 		s.sentKbps.Store(b * 8 / 1000)
 		e := s.stEncUs.Swap(0)
@@ -1081,13 +1155,16 @@ func (s *Session) statsLoop() {
 		tx := s.stSubmitUs.Swap(0)
 		drops := s.stQueueDrops.Swap(0)
 		s.mu.Lock()
-		vs := s.vs
+		vs, v := s.vs, s.video
 		s.mu.Unlock()
 		bwe := 0
 		if s.bwe != nil {
 			bwe = s.bwe.GetTargetBitrate() / 1000
 		}
 		st := map[string]any{"t": "hstats", "fps": f, "kbps": b * 8 / 1000, "target": vs.Kbps, "bwe": bwe, "w": vs.W, "h": vs.H, "codec": vs.Codec}
+		if v != nil {
+			st["colorMode"] = v.ColorMode()
+		}
 		if f > 0 {
 			st["encMs"] = float64(e) / float64(f) / 1000
 			st["hostMs"] = float64(c) / float64(f) / 1000
@@ -1111,7 +1188,7 @@ func (s *Session) statsLoop() {
 func (s *Session) info() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return map[string]any{"id": s.id, "name": s.name, "os": s.os, "ip": s.ip, "auth": s.kind, "since": s.started.Unix(), "video": s.vs}
+	return map[string]any{"id": s.id, "name": s.name, "os": s.os, "ip": s.ip, "auth": s.kind, "view": s.caps.View, "since": s.started.Unix(), "video": s.vs}
 }
 
 // Close tears the session down (idempotent).
@@ -1139,7 +1216,9 @@ func (s *Session) Close(reason string) {
 		s.term.close()
 	}
 	s.files.closeAll()
-	native.ReleaseAll()
+	if !s.caps.View {
+		native.ReleaseAll()
+	}
 	if s.privacy.Load() {
 		native.Privacy(false)
 	}
@@ -1170,7 +1249,16 @@ func (s *Session) captureDied(v *native.Video, reason string) {
 			return
 		case <-time.After(wait):
 		}
-		s.displays = native.Displays()
+		displays := native.Displays()
+		s.mu.Lock()
+		replaced := s.video != nil && s.video != v
+		if len(displays) > 0 {
+			s.displays = displays
+		}
+		s.mu.Unlock()
+		if replaced {
+			return
+		}
 		if err := s.startVideo(); err == nil {
 			log.Printf("session %s: capture restored (attempt %d)", s.id[:8], i+1)
 			s.requestKeyframe(true)
@@ -1211,15 +1299,18 @@ func (s *Session) sharpenLoop() {
 		if v == nil {
 			continue
 		}
-		boost := max(vs.Kbps*3, 20000)
-		if lim := vs.MaxKbps * 2; boost > lim {
-			boost = lim
+		// Keep static-text refinement within the currently deliverable rate.
+		// A high bitrate IDR on an already full relay can delay many later frames.
+		boost := min(vs.MaxKbps, vs.Kbps+vs.Kbps/2)
+		if s.bwe != nil {
+			if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > 0 {
+				boost = min(boost, max(800, estimate*9/10))
+			}
 		}
-		if s.recentLoss() > 30 { // the link is genuinely struggling: stay modest
-			boost = min(boost, vs.Kbps*3/2)
+		if s.recentLoss() > 30 {
+			boost = min(boost, vs.Kbps)
 		}
-		if boost <= vs.Kbps {
-			s.lastSharpen.Store(lm)
+		if boost <= 0 {
 			continue
 		}
 		s.sharpenUntil.Store(time.Now().Add(400 * time.Millisecond).UnixNano())
