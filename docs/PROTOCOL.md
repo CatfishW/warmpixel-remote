@@ -90,3 +90,9 @@ access = HMAC(master, "host-access")  → 登录同账号的被控端接受它�
 独立 `-mode turn` 服务可以用 `WPR_RELAY_JOIN_TOKEN` 启用 `POST /api/relay/credentials`。客户端通过 HTTPS 在 Authorization Bearer 请求头携带加入码。服务返回 `ice[]` 与 Unix 秒数 `expires`，授权失败返回 401。此请求不含设备代码、配对密钥或账号令牌。无加入码的 Warmpixel 站点继续通过现有匿名 `ctl → welcome` 提供中继列表。
 
 选中的私有服务器只改变本设备创建 WebRTC 连接时的 ICE 配置。在认证的数据通道内，被控端可通过 `hstats.relayName` 报告已选中的本地中继；只有实际选中备用中继时才报告 `relayFallback`。
+
+## 观看权限与画面恢复（0.5.0）
+
+主控请求只观看时设置 `caps.view` 和 `caps.viewAuth`，并在既有 PAKE 的通道标识后追加 `|view`。主控在加密通道内检查 `hello.caps.enforcedView` 和 `viewOnly`。常规控制继续使用原有通道标识。被控端也可以在本机策略或同意提示中收紧最终权限。
+
+观看时允许的控制消息为 `ping`、`video`、`audio`、`kf`、`recover-video`、`delivery` 和 `bye`。这些会话不接收输入、文件或终端数据。可选的 `delivery` 报告 RTT 和中继标志，仅用于本次视频传输节奏。`hstats.sourceUpdates` 是源端实际变化数，`encodedFrames` 包括缓存画面的重新编码。`colorMode` 报告采集端实际使用的色彩转换路径。

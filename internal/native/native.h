@@ -19,6 +19,7 @@ extern "C" {
 // Encoded video access unit. Annex-B byte stream (00 00 00 01 start codes);
 // on keyframes the parameter sets (VPS/SPS/PPS) are prepended.
 // pts_us / capture_us use the wpr_now_us() clock; enc_us = time spent encoding.
+extern int wprVideoReady(uintptr_t h); // consult downstream capacity before encoding a dependent frame
 extern void wprOnVideo(uintptr_t h, uint8_t *data, int len, int keyframe, int64_t capture_us, int32_t enc_us);
 // System audio: 48 kHz, stereo, interleaved float32, any chunk size.
 extern void wprOnAudio(uintptr_t h, float *pcm, int frames);
@@ -61,6 +62,8 @@ typedef struct {
 int wpr_codec_supported(int codec); // 1 if hardware encode is available
 // Starts capture+encode. Returns a handle > 0, or 0 with a message in err.
 int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int errlen);
+uint64_t wpr_video_change_seq(int64_t s); // genuine source changes; excludes cached refresh frames
+void wpr_video_refresh(int64_t s); // re-encode the cached picture using its existing references
 void wpr_video_keyframe(int64_t s);             // next frame is an IDR
 void wpr_video_bitrate(int64_t s, int32_t kbps); // live bitrate change
 void wpr_video_stop(int64_t s);

@@ -85,6 +85,7 @@ type authOffer struct {
 type localDecision struct{ accept, view bool }
 
 type caps struct {
+	Detail     bool     `json:"detail,omitempty"`
 	AllRegions bool     `json:"allRegions,omitempty"`
 	FreshRoute bool     `json:"freshRoute,omitempty"`
 	ViewAuth   bool     `json:"viewAuth,omitempty"`
@@ -385,6 +386,7 @@ func (a *Agent) onKnock(from, ip string, b *body) {
 	if len(b.S) != 32 || len(b.Auth) == 0 || len(b.Auth) > 4 {
 		return
 	}
+	a.Cfg.MaybeRotateTemp(false)
 	st := a.Cfg.Get()
 	sid, err := hex.DecodeString(b.S)
 	if err != nil {
@@ -521,6 +523,7 @@ func (a *Agent) onConfirm(from string, b *body) {
 	if k == nil || k.from != from || time.Since(k.created) > 2*time.Minute {
 		return
 	}
+	a.Cfg.MaybeRotateTemp(false)
 	current := a.Cfg.Get()
 	if b.Kind == "temp" && current.TempRevision != k.tempRevision {
 		a.sendTo(from, body{K: "deny", S: b.S, Reason: "code-changed"})

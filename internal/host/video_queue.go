@@ -19,6 +19,7 @@ type videoQueue struct {
 	ready          chan struct{}
 	pending, spare *encodedFrame
 	needKey        bool
+	sending        bool
 	lastRequest    time.Time
 }
 
@@ -61,15 +62,26 @@ func (q *videoQueue) requestLocked() bool {
 	q.lastRequest = time.Now()
 	return true
 }
+
+// Discard raw capture work before compression so references stay decodable.
+func (q *videoQueue) canEncode(slow bool) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.pending == nil && (!slow || !q.sending)
+}
 func (q *videoQueue) take() *encodedFrame {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	f := q.pending
+	if f != nil {
+		q.sending = true
+	}
 	q.pending = nil
 	return f
 }
 func (q *videoQueue) recycle(f *encodedFrame) {
 	q.mu.Lock()
+	q.sending = false
 	if q.spare == nil {
 		q.spare = f
 	}

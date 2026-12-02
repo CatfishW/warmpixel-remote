@@ -11,7 +11,14 @@ import (
 
 // Rank only servers already supplied by this device's signaling registry.
 // Keep STUN candidates even when a genuinely slower TURN region is omitted.
+type routeProbe struct {
+	key  string
+	done chan struct{}
+	fast []int
+}
+
 type SystemRoutes struct {
+	pending   *routeProbe
 	mu        sync.Mutex
 	key       string
 	until     time.Time
@@ -63,6 +70,17 @@ func (r *SystemRoutes) Select(ctx context.Context, servers []webrtc.ICEServer, f
 		r.mu.Unlock()
 		return systemChoices(servers, cached)
 	}
+	if existing := r.pending; existing != nil && existing.key == k {
+		r.mu.Unlock()
+		select {
+		case <-existing.done:
+			return systemChoices(servers, existing.fast)
+		case <-ctx.Done():
+			return servers
+		}
+	}
+	pending := &routeProbe{key: k, done: make(chan struct{})}
+	r.pending = pending
 	r.mu.Unlock()
 	check, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
@@ -102,12 +120,17 @@ collect:
 			break collect
 		}
 	}
-	if len(near) > 0 {
-		r.mu.Lock()
-		r.key = k
-		r.preferred = near
-		r.until = time.Now().Add(2 * time.Minute)
-		r.mu.Unlock()
+	r.mu.Lock()
+	pending.fast = near
+	if r.pending == pending {
+		r.pending = nil
+		if len(near) > 0 {
+			r.key = k
+			r.preferred = near
+			r.until = time.Now().Add(2 * time.Minute)
+		}
 	}
+	close(pending.done)
+	r.mu.Unlock()
 	return systemChoices(servers, near)
 }

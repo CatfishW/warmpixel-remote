@@ -59,6 +59,9 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		return "", err
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
+	if prior := updateWindowToken(dataDir, "127.0.0.1:"+itoa(port), host.Version, time.Now()); prior != "" {
+		uiToken = prior
+	}
 	okHost := map[string]bool{"127.0.0.1:" + itoa(port): true, "localhost:" + itoa(port): true}
 
 	mux := http.NewServeMux()
@@ -85,6 +88,7 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		json.NewEncoder(w).Encode(v)
 	}
 	state := func() map[string]any {
+		a.Cfg.MaybeRotateTemp(false)
 		st := a.Cfg.Get()
 		pairs := make([]map[string]any, 0, len(st.Pairings))
 		for _, p := range st.Pairings {

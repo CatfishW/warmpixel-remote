@@ -109,7 +109,7 @@ export class Signal {
           continue;
         }
         sockets.push(ws);
-        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: '0.5.0' }));
+        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: __WPR_VERSION__ }));
         ws.onmessage = (ev) => {
           let m: any;
           try {

@@ -20,6 +20,7 @@ export interface Credentials {
 }
 
 export interface Caps {
+  detail?: boolean;
   view?: boolean;
   viewAuth?: boolean;
   freshRoute?: boolean;
@@ -150,6 +151,7 @@ export class RemoteSession extends EventTarget {
   private picture = new PictureWatch();
   private lastRefresh = -Infinity;
   private hostReportAt = -Infinity;
+  private lastPathReport = -Infinity;
   private lastAdaptedReport = -Infinity;
   captureSampleAt = -Infinity;
   private setupTimer = 0;
@@ -215,6 +217,9 @@ export class RemoteSession extends EventTarget {
     });
     await initClient({ module_or_path: wasmURL });
     if (this.state === 'closed') return;
+    const leavePage = (e: PageTransitionEvent) => { if (!e.persisted) this.close(); };
+    window.addEventListener('pagehide', leavePage);
+    this.offs.push(() => window.removeEventListener('pagehide', leavePage));
     this.auth = new Handshake(this.hostId);
     if (this.requestedView) this.auth.restrict_to_view();
     this.adaptation = new AdaptiveVideo();
@@ -410,7 +415,7 @@ export class RemoteSession extends EventTarget {
 
   // ---- outgoing
   ctl(m: any) {
-    if ((!this.hello || this.viewOnly) && !['ping','video','audio','kf','recover-video','bye'].includes(m.t)) return;
+    if ((!this.hello || this.viewOnly) && !['ping','video','audio','kf','recover-video','delivery','bye'].includes(m.t)) return;
     const c = this.ch.ctl;
     if (c?.readyState === 'open') c.send(JSON.stringify(m));
   }
@@ -436,15 +441,15 @@ export class RemoteSession extends EventTarget {
     if (this.ch.term?.readyState === 'open') this.ch.term.send(b as any);
   }
 
-  refreshPicture() {
+  refreshPicture(manual = true) {
     const now = performance.now();
     if (!this.hello || this.state !== 'connected' || now - this.lastRefresh < 750) return;
     this.lastRefresh = now;
     this.picture.activity(now);
-    this.ctl({ t: this.hello.caps?.videoRecovery ? 'recover-video' : 'kf' });
+    this.ctl({ t: this.hello.caps?.videoRecovery ? 'recover-video' : 'kf', restart: manual });
   }
 
-  setVideo(v: Partial<{ display: number; w: number; h: number; fps: number; maxKbps: number; kbps: number; cursor: string }>, automatic?: boolean, text = false) {
+  setVideo(v: Partial<{ display: number; w: number; h: number; fps: number; maxKbps: number; kbps: number; cursor: string; detail: boolean }>, automatic?: boolean, text = false) {
     if (automatic !== undefined) {
       const next = automatic || text ? { w: v.w ?? 0, h: v.h ?? 0 } : null;
       if (this.textMode !== text || this.autoSize?.w !== next?.w || this.autoSize?.h !== next?.h || (v.fps && this.desiredFPS !== v.fps)) {
@@ -528,6 +533,10 @@ export class RemoteSession extends EventTarget {
         return (server && (Array.isArray(urls) ? urls : [urls]).some(u => u.split('?')[0] === server)) ||
           (rc?.candidateType === 'relay' && rc.address === node.host);
       });
+      if (this.hello?.caps?.videoRecovery && this.stats.rtt != null && performance.now() - this.lastPathReport > 1800) {
+        this.lastPathReport = performance.now();
+        this.ctl({ t: 'delivery', rtt: Math.max(1,Math.round(this.stats.rtt)), relayed: !!relayed });
+      }
       const label = name || remoteName || (fallback ? '系统备用' : region?.name || '');
       this.stats.path = relayed ? (label ? '中转 · ' + label : '中转') : lan ? 'P2P · 局域网' : 'P2P 直连';
     }
@@ -536,19 +545,19 @@ export class RemoteSession extends EventTarget {
     this.stats.hostEncMs = h.encMs == null ? undefined : Math.round(h.encMs * 10) / 10;
     this.stats.hostMs = h.hostMs == null ? undefined : Math.round(h.hostMs * 10) / 10;
     this.stats.bwe = h.bwe;
-    if (time - this.captureSampleAt > 2500) delete (this.stats as any).captureToDisplayMs;
+    if (!decoded || time - this.captureSampleAt > 2500) delete (this.stats as any).captureToDisplayMs;
     this.stats.e2eMs = decoded > 0 && this.stats.hostMs != null && this.stats.rtt != null && this.stats.decodeMs != null && this.stats.jitterMs != null
       ? Math.round(this.stats.hostMs + this.stats.rtt / 2 + this.stats.jitterMs + this.stats.decodeMs + 500 / this.displayHz) : undefined;
     if (this.hello && this.pc?.getReceivers().some(rx => rx.track?.kind === 'video')) {
-      if (this.picture.update(time, decoded, incoming, h.fps > 0 || h.queueDrops > 0, !document.hidden)) this.refreshPicture();
-      this.stats.picture = this.picture.state;
+      if (this.picture.update(time, decoded, incoming, (h.sourceUpdates ?? h.encodedFrames ?? h.fps) > 1 || h.queueDrops > 0, !document.hidden)) this.refreshPicture(false);
+      this.stats.picture = h.sourceUpdates === 0 && this.picture.state === 'moving' ? 'quiet' : this.picture.state;
     }
     if (this.autoSize && this.adaptation && this.vstate && h.fps != null && this.hostReportAt !== this.lastAdaptedReport) {
       this.lastAdaptedReport = this.hostReportAt;
       const v = this.vstate;
-      const cadence = this.adaptation.delivery(this.desiredFPS, v.fps, v.w * v.h, h.fps, this.stats.fps,
+      const cadence = this.adaptation.delivery(this.desiredFPS, v.fps, v.w * v.h, Math.max(h.fps, h.sourceUpdates || 0), this.stats.fps,
         h.kbps || 0, h.bwe || 0, this.stats.lossPct || 0, freeze, h.queueDrops || 0);
-      const resize = !this.textMode && !cadence && this.adaptation.sample(v.fps, h.fps, h.hostMs || 0, this.stats.decodeMs || 0,
+      const resize = !this.textMode && !cadence && this.adaptation.sample(v.fps, h.fps, Math.max(h.encMs || 0, (h.hostMs || 0) - (h.sendMs || 0)), this.stats.decodeMs || 0,
         v.fps <= 24 ? (this.stats.lossPct || 0) : 0);
       if (cadence || resize) this.setVideo({});
     }

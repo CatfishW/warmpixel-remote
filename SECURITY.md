@@ -12,6 +12,12 @@ Both UDP and TCP listeners require expiring TURN credentials for media allocatio
 
 A local reverse proxy terminates TLS. It must overwrite client-supplied forwarding headers and bind the backend to loopback. Run the service under the included systemd unit and drop-in. These controls protect local services and bound process resources. Volumetric attacks that fill the upstream link require mitigation by its network provider.
 
+## View-only authorization
+
+The controller binds a watch request to its password-exchange channel identifier. The host applies an explicit media-only control allowlist, withholds clipboard contents and skips input, file and terminal handlers. The local operator can restrict new sessions and can downgrade an incoming approval to view-only. Rotating a verification code invalidates pending authentications made with the earlier code.
+
+The loopback UI uses a private random token and Host validation. During an in-place update the new process can continue the already authorized local window once, on the same loopback origin, using the recent install record and the previous private UI launch file. Ordinary launches generate a fresh token.
+
 ## Personal relays
 
 An operator can enable invite-only credential issuance on a standalone TURN node. The enrollment code is distinct from the TURN signing secret. The endpoint accepts a bearer token over HTTPS, issues 12-hour TURN credentials, disables response caching and applies origin checks and bounded request limits. Adding a node affects the local device. Credentials are excluded from the device vault and are never advertised to other controllers. See [personal relay setup](docs/PERSONAL-RELAYS.md).

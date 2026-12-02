@@ -93,7 +93,7 @@ export function App() {
     if (pending.current !== s) return; // cancelled while probing codecs
     s.displayHz = caps.fps;
     const initial = videoRequest(prefs, s.displayHz, innerWidth, innerHeight, devicePixelRatio, caps.touch, mode === 'view');
-    Object.assign(caps, { w: initial.w, h: initial.h, fps: initial.fps, kbps: initial.maxKbps });
+    Object.assign(caps, { w: initial.w, h: initial.h, fps: initial.fps, kbps: initial.maxKbps, detail: initial.detail });
     if (prefs.codec !== 'auto') caps.codecs = [prefs.codec, 'H264'];
     s.addEventListener('state', (e: any) => {
       const st = e.detail as string;

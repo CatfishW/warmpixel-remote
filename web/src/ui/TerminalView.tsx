@@ -16,6 +16,7 @@ export function TerminalView({ s, onLeave }: { s: RemoteSession; onLeave: () => 
   const [hello, setHello] = useState<any>(s.hello);
   const [rtt, setRtt] = useState(0);
   const [files, setFiles] = useState(false);
+  const [problem, setProblem] = useState('');
   const [state, setState] = useState<'starting' | 'ok' | 'exit' | 'denied' | 'error'>('starting');
   const [font, setFont] = useState(() => Number(localStorage.getItem('wpr.termFont') || 15));
 
@@ -68,6 +69,7 @@ export function TerminalView({ s, onLeave }: { s: RemoteSession; onLeave: () => 
       };
       const onErr = (e: any) => {
         setState('error');
+        setProblem(e.detail?.err || '被控端未能打开终端');
         term.write('\r\n\x1b[31m无法打开终端：' + (e.detail?.err || '') + '\x1b[0m\r\n');
       };
       s.addEventListener('termdata', onData);
@@ -97,7 +99,9 @@ export function TerminalView({ s, onLeave }: { s: RemoteSession; onLeave: () => 
         s.removeEventListener('term.err', onErr);
         term.dispose();
       };
-    })();
+    })().catch(() => {
+      if (!disposed) { setState('error'); setProblem('终端组件加载失败，请重新打开窗口'); }
+    });
     return () => {
       disposed = true;
       cleanup();
@@ -150,6 +154,8 @@ export function TerminalView({ s, onLeave }: { s: RemoteSession; onLeave: () => 
           </button>
         </div>
       </div>
+      {state === 'starting' && <div class="small dim" role="status">正在等待被控端打开终端…</div>}
+      {state === 'error' && <div class="term-msg" role="alert">{problem}</div>}
       <div class="term-body">
         {state === 'denied' ? (
           <div class="term-msg">对方关闭了"允许远程终端"，或系统不支持。可在对方设备的设置中开启。</div>

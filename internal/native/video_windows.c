@@ -85,6 +85,8 @@ typedef struct {
 	char err[256];
 	volatile LONG stop;
 	volatile LONG want_key;
+	volatile LONG want_refresh;
+	volatile LONG64 changes;
 	volatile LONG64 key_req_us;
 	volatile LONG new_kbps;
 	SRWLOCK cb_lock;
@@ -1539,7 +1541,10 @@ static int can_submit(video *v) {
 	if (!v->mft || !v->have_desk) return 0;
 	if (v->async && v->need_input <= 0) return 0;
 	if (v->hw_input && meta_inflight(v) >= RING - 1) return 0; // ring texture may still be read by the encoder
-	return 1;
+	AcquireSRWLockShared(&v->cb_lock);
+    int ready=!v->dead && !v->stop && wprVideoReady(v->handle);
+    ReleaseSRWLockShared(&v->cb_lock);
+    return ready;
 }
 
 // 1 = submitted, 0 = encoder busy (retry), -1 = failed (frame dropped)
@@ -1996,7 +2001,10 @@ static void video_loop(video *v) {
 				continue;
 			}
 		}
-		if (dirty && can_submit(v) && now - last_enc >= min_gap) {
+		if (InterlockedExchange(&v->want_refresh,0) && !dirty && v->have_desk) {
+            dirty=1; dirty_cap=now;
+        }
+        if (dirty && can_submit(v) && now - last_enc >= min_gap) {
 			int r = encode_frame(v, dirty_cap);
 			// 0 = encoder busy: keep the frame; an async MFT says when it accepts input again.
 			if (r != 0) dirty = 0;
@@ -2077,6 +2085,7 @@ static void video_loop(video *v) {
 		}
 		if (res) IDXGIResource_Release(res);
 		if (changed) {
+            InterlockedIncrement64(&v->changes);
 			dirty = 1;
 			dirty_cap = cap;
 		}
@@ -2232,6 +2241,19 @@ int wpr_video_color_mode(int64_t s) {
 	LONG mode = InterlockedCompareExchange(&v->color_mode, 0, 0);
 	reg_unlock(&g_vreg);
 	return (int)mode;
+}
+
+uint64_t wpr_video_change_seq(int64_t s) {
+    video *v=reg_lock(&g_vreg,s);if(!v)return 0;
+    uint64_t seq=(uint64_t)InterlockedCompareExchange64(&v->changes,0,0);
+    reg_unlock(&g_vreg);return seq;
+}
+
+void wpr_video_refresh(int64_t s) {
+    video *v=reg_lock(&g_vreg,s);
+    if (!v) return;
+    InterlockedExchange(&v->want_refresh,1);
+    reg_unlock(&g_vreg);
 }
 
 void wpr_video_keyframe(int64_t s) {

@@ -50,6 +50,7 @@ const (
 )
 
 type videoState struct {
+	Detail  bool   `json:"detail,omitempty"`
 	Display uint32 `json:"display"`
 	W       int    `json:"w"`
 	H       int    `json:"h"`
@@ -86,32 +87,35 @@ type Session struct {
 	bweCh chan cc.BandwidthEstimator
 	bwe   cc.BandwidthEstimator
 
-	mu              sync.Mutex
-	startMu         sync.Mutex
-	video           *native.Video
-	vs              videoState
-	displays        []native.Display
-	payloader       rtp.Payloader
-	seq             uint16
-	pdID            uint8
-	actID           uint8
-	lastKey         time.Time
-	lastRecovery    time.Time
-	recoveryPending atomic.Bool
-	encoderFrames   atomic.Uint64
-	remoteSet       bool
-	pendICE         []webrtc.ICECandidateInit
+	mu               sync.Mutex
+	startMu          sync.Mutex
+	video            *native.Video
+	vs               videoState
+	displays         []native.Display
+	payloader        rtp.Payloader
+	seq              uint16
+	pdID             uint8
+	actID            uint8
+	lastKey          time.Time
+	lastRecovery     time.Time
+	recoveryPending  atomic.Bool
+	awaitingKey      atomic.Bool
+	lastSourceChange atomic.Int64
+	detailRateUntil  atomic.Int64
+	repairSequence   atomic.Uint64
+	encoderFrames    atomic.Uint64
+	remoteSet        bool
+	pendICE          []webrtc.ICECandidateInit
 
 	connected atomic.Bool
 	// congestion signals: measured send rate (statsLoop) and receiver-reported loss
 	sentKbps     atomic.Int64
 	lastSentFPS  atomic.Int64
+	pathRTT      atomic.Int64
+	slowPath     atomic.Bool
+	slowSince    atomic.Int64
 	lossPermille atomic.Int64
 	lossAt       atomic.Int64
-	// post-motion sharpening: see sharpenLoop
-	lastMotion   atomic.Int64
-	lastSharpen  atomic.Int64
-	sharpenUntil atomic.Int64
 	closed       atomic.Bool
 	done         chan struct{}
 
@@ -230,7 +234,7 @@ func (s *Session) initialVideo() videoState {
 	if s.caps.View {
 		cursor = "embed"
 	}
-	return videoState{Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, 12000), Cursor: cursor}
+	return videoState{Detail: s.caps.Detail, Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, 4000), Cursor: cursor}
 }
 
 func (s *Session) buildAPI() error {
@@ -417,6 +421,14 @@ func (s *Session) start() error {
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
 			if !s.connected.Swap(true) && !s.noMedia() {
+				if t := pc.SCTP(); t != nil && t.Transport() != nil && t.Transport().ICETransport() != nil {
+					ice := t.Transport().ICETransport()
+					if ps, ok := ice.GetSelectedCandidatePairStats(); ok {
+						pair, _ := ice.GetSelectedCandidatePair()
+						relayed := pair != nil && (pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay)
+						s.observePath(int(ps.CurrentRoundTripTime*1000), relayed)
+					}
+				}
 				s.requestKeyframe(true)
 			}
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
@@ -547,6 +559,7 @@ func (s *Session) startVideo() error {
 	v, err := native.StartVideo(native.VideoConfig{
 		DisplayID: vs.Display, Width: vs.W, Height: vs.H, FPS: vs.FPS, BitrateKbps: vs.Kbps,
 		Codec: s.codec, ShowCursor: vs.Cursor == "embed",
+		CanEncode: func() bool { return s.frameQueue.canEncode(s.slowPath.Load()) },
 	}, s.onFrame)
 	if err != nil {
 		return fmt.Errorf("capture: %w", err)
@@ -566,23 +579,45 @@ func (s *Session) startVideo() error {
 	return nil
 }
 
+// A settled desktop may spend more bits on one picture. The RTP pacer keeps
+// using the network budget; this temporary hint only affects encoder quality.
+func (s *Session) stillBudget(v *native.Video, vs videoState) {
+	if !vs.Detail {
+		return
+	}
+	target := min(vs.MaxKbps, max(vs.Kbps, min(24000, vs.W*vs.H/150)))
+	if target <= vs.Kbps {
+		return
+	}
+	s.detailRateUntil.Store(time.Now().Add(850 * time.Millisecond).UnixNano())
+	v.SetBitrate(target)
+}
+
 func (s *Session) requestKeyframe(force bool) {
 	s.mu.Lock()
-	v := s.video
-	if !force && time.Since(s.lastKey) < 200*time.Millisecond {
+	v, vs := s.video, s.vs
+	gap := 200 * time.Millisecond
+	if s.slowPath.Load() {
+		gap = max(gap, min(2*time.Second, time.Duration(s.pathRTT.Load()*2)*time.Millisecond))
+	}
+	if !force && time.Since(s.lastKey) < gap {
 		s.mu.Unlock()
 		return
 	}
 	s.lastKey = time.Now()
 	s.mu.Unlock()
 	if v != nil {
+		if changed := s.lastSourceChange.Load(); changed != 0 && time.Since(time.Unix(0, changed)) > 350*time.Millisecond {
+			s.stillBudget(v, vs)
+		}
+		s.awaitingKey.Store(true)
 		v.Keyframe()
 	}
 }
 
 // If even a forced refresh produces no encoded output, restart that capture
 // generation once. A slow socket or a quiet-but-healthy encoder requires no reset.
-func (s *Session) recoverVideo() {
+func (s *Session) recoverVideo(manual bool) {
 	if s.noMedia() || !s.connected.Load() || s.closed.Load() || !s.recoveryPending.CompareAndSwap(false, true) {
 		return
 	}
@@ -598,7 +633,7 @@ func (s *Session) recoverVideo() {
 			return
 		case <-time.After(2 * time.Second):
 		}
-		if s.encoderFrames.Load() != before || s.closed.Load() {
+		if (!manual && s.encoderFrames.Load() != before) || s.closed.Load() {
 			return
 		}
 		s.mu.Lock()
@@ -646,14 +681,36 @@ func (s *Session) recentLoss() int64 {
 	return s.lossPermille.Load()
 }
 
+func (s *Session) observePath(rtt int, relayed bool) {
+	if rtt <= 0 || rtt > 5000 {
+		return
+	}
+	s.pathRTT.Store(int64(rtt))
+	slow := rtt >= 240 || (relayed && rtt >= 140)
+	if s.slowPath.Swap(slow) == slow || !slow {
+		return
+	}
+	s.slowSince.Store(time.Now().UnixNano())
+	s.mu.Lock()
+	s.vs.Kbps = min(s.vs.Kbps, 2000)
+	v, kbps := s.video, s.vs.Kbps
+	s.mu.Unlock()
+	if v != nil {
+		v.SetBitrate(kbps)
+	}
+}
+
 func (s *Session) onBWE(bps int) {
 	s.mu.Lock()
 	target := bps / 1000 * 95 / 100
+	if s.slowPath.Load() && time.Since(time.Unix(0, s.slowSince.Load())) < 3*time.Second {
+		target = min(target, 2000)
+	}
 	if target > s.vs.MaxKbps {
 		target = s.vs.MaxKbps
 	}
 	loss := s.recentLoss()
-	if target < s.vs.Kbps && loss < 20 && s.lastSentFPS.Load() < 4 && s.sentKbps.Load()*10 < int64(s.vs.Kbps)*6 {
+	if target < s.vs.Kbps && loss < 20 && (!s.slowPath.Load() || s.lastSentFPS.Load() < 4) && s.sentKbps.Load()*10 < int64(s.vs.Kbps)*6 {
 		// Application-limited: a quiet desktop sends far below the target, and GCC
 		// then caps its estimate near what it saw. That is not congestion — keep
 		// the current bitrate so the next burst of motion is not starved.
@@ -678,7 +735,7 @@ func (s *Session) onBWE(bps int) {
 	s.vs.Kbps = target
 	v := s.video
 	s.mu.Unlock()
-	if v != nil {
+	if v != nil && time.Now().UnixNano() >= s.detailRateUntil.Load() {
 		v.SetBitrate(target)
 	}
 }
@@ -690,14 +747,18 @@ func (s *Session) onFrame(data []byte, key bool, capUs int64, encUs int32) {
 		return
 	}
 	s.encoderFrames.Add(1)
+	if key && s.awaitingKey.Swap(false) {
+		s.repairSequence.Add(1)
+	}
 	request, drops := s.frameQueue.offer(data, key, capUs, encUs)
 	s.stQueueDrops.Add(int64(drops))
 	if request {
-		go s.requestKeyframe(true)
+		go s.requestKeyframe(false)
 	}
 }
 
 func (s *Session) sendVideoLoop() {
+	var pacer videoPacer
 	for {
 		select {
 		case <-s.done:
@@ -706,7 +767,7 @@ func (s *Session) sendVideoLoop() {
 			f := s.frameQueue.take()
 			if f != nil {
 				if !s.closed.Load() {
-					s.sendFrame(f)
+					s.sendFrame(f, &pacer)
 				}
 				s.frameQueue.recycle(f)
 			}
@@ -714,11 +775,8 @@ func (s *Session) sendVideoLoop() {
 	}
 }
 
-func (s *Session) sendFrame(f *encodedFrame) {
+func (s *Session) sendFrame(f *encodedFrame, pacer *videoPacer) {
 	capUs, data := f.capture, f.data
-	if now := time.Now().UnixNano(); now > s.sharpenUntil.Load() {
-		s.lastMotion.Store(now)
-	}
 	now := native.NowUs()
 	payloads := s.payloader.Payload(rtpMTU, data)
 	ts := uint32(capUs * 9 / 100) // 90 kHz from the capture clock
@@ -730,9 +788,18 @@ func (s *Session) sendFrame(f *encodedFrame) {
 	binary.BigEndian.PutUint64(act[:], secs<<32|frac)
 
 	s.mu.Lock()
-	pd, ac := s.pdID, s.actID
+	pd, ac, kbps := s.pdID, s.actID, s.vs.Kbps
 	s.mu.Unlock()
+	paced := s.slowPath.Load()
+	if paced && s.bwe != nil {
+		if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > 0 {
+			kbps = min(kbps, estimate)
+		}
+	}
 	for i, p := range payloads {
+		if paced && i%paceGroup == 0 && !pacer.wait(s.done, max(500, kbps), payloads[i:min(i+paceGroup, len(payloads))]) {
+			return
+		}
 		pkt := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: i == len(payloads)-1, SequenceNumber: s.seq, Timestamp: ts}, Payload: p}
 		s.seq++
 		if pd != 0 {
@@ -946,22 +1013,25 @@ func (s *Session) onCtlOpen() {
 }
 
 type ctlMsg struct {
-	T      string          `json:"t"`
-	Video  *videoState     `json:"v,omitempty"`
-	T0     float64         `json:"t0,omitempty"`
-	On     bool            `json:"on,omitempty"`
-	Action int             `json:"action,omitempty"`
-	Text   string          `json:"text,omitempty"`
-	PNG    string          `json:"png,omitempty"`
-	Name   string          `json:"name,omitempty"`
-	Cols   int             `json:"cols,omitempty"`
-	Rows   int             `json:"rows,omitempty"`
-	Raw    json.RawMessage `json:"-"`
+	Restart bool            `json:"restart,omitempty"`
+	RTT     int             `json:"rtt,omitempty"`
+	Relayed bool            `json:"relayed,omitempty"`
+	T       string          `json:"t"`
+	Video   *videoState     `json:"v,omitempty"`
+	T0      float64         `json:"t0,omitempty"`
+	On      bool            `json:"on,omitempty"`
+	Action  int             `json:"action,omitempty"`
+	Text    string          `json:"text,omitempty"`
+	PNG     string          `json:"png,omitempty"`
+	Name    string          `json:"name,omitempty"`
+	Cols    int             `json:"cols,omitempty"`
+	Rows    int             `json:"rows,omitempty"`
+	Raw     json.RawMessage `json:"-"`
 }
 
 func allowedInView(t string) bool {
 	switch t {
-	case "ping", "video", "audio", "kf", "recover-video", "bye":
+	case "ping", "video", "audio", "kf", "recover-video", "delivery", "bye":
 		return true
 	}
 	return false
@@ -982,7 +1052,9 @@ func (s *Session) onCtl(data []byte) {
 	case "kf":
 		s.requestKeyframe(false)
 	case "recover-video":
-		s.recoverVideo()
+		s.recoverVideo(m.Restart)
+	case "delivery":
+		s.observePath(m.RTT, m.Relayed)
 	case "video":
 		if m.Video == nil {
 			return
@@ -1084,7 +1156,7 @@ func (s *Session) applyVideo(req videoState) {
 	if cursor != "embed" {
 		cursor = "local"
 	}
-	next := videoState{Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(cur.Kbps, max), Cursor: cursor, Codec: cur.Codec}
+	next := videoState{Detail: req.Detail, Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(cur.Kbps, max), Cursor: cursor, Codec: cur.Codec}
 	restart := next.Display != cur.Display || next.W != cur.W || next.H != cur.H || next.FPS != cur.FPS || next.Cursor != cur.Cursor
 	if req.Kbps > 0 { // fixed bitrate requested
 		next.Kbps = min(req.Kbps, max)
@@ -1140,6 +1212,8 @@ func (s *Session) clipLoop() {
 func (s *Session) statsLoop() {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var produced, sourceSeq uint64
+	var lastCapture *native.Video
 	for {
 		select {
 		case <-s.done:
@@ -1164,6 +1238,13 @@ func (s *Session) statsLoop() {
 		st := map[string]any{"t": "hstats", "fps": f, "kbps": b * 8 / 1000, "target": vs.Kbps, "bwe": bwe, "w": vs.W, "h": vs.H, "codec": vs.Codec}
 		if v != nil {
 			st["colorMode"] = v.ColorMode()
+			seq := v.ChangeSeq()
+			if v != lastCapture || seq < sourceSeq {
+				sourceSeq = 0
+				lastCapture = v
+			}
+			st["sourceUpdates"] = seq - sourceSeq
+			sourceSeq = seq
 		}
 		if f > 0 {
 			st["encMs"] = float64(e) / float64(f) / 1000
@@ -1180,6 +1261,9 @@ func (s *Session) statsLoop() {
 				}
 			}
 		}
+		current := s.encoderFrames.Load()
+		st["encodedFrames"] = current - produced
+		produced = current
 		st["queueDrops"] = drops
 		s.sendCtl(st)
 	}
@@ -1271,26 +1355,22 @@ func (s *Session) captureDied(v *native.Video, reason string) {
 // noMedia: port-mapping and terminal-only sessions never start screen capture.
 func (s *Session) noMedia() bool { return s.caps.Mode == "tunnel" || s.caps.Mode == "terminal" }
 
-// sharpenLoop: once the screen stops changing (~300 ms after the last real frame),
-// re-encode the settled picture as one keyframe at a boosted bitrate, then drop
-// back. Low-latency rate control spends few bits per frame while things move;
-// this gives text and UI full sharpness as soon as motion ends (one frame,
-// only after motion, so a static screen costs nothing).
+// Refine a settled desktop with inter frames. Replacing it with a large IDR
+// can both damage fine text and congest a slow relay. Bound the work per burst.
 func (s *Session) sharpenLoop() {
-	t := time.NewTicker(100 * time.Millisecond)
-	defer t.Stop()
+	clock := time.NewTicker(100 * time.Millisecond)
+	defer clock.Stop()
+	var observed *native.Video
+	var sequence, repair uint64
+	var next time.Time
+	remaining := 0
 	for {
 		select {
 		case <-s.done:
 			return
-		case <-t.C:
+		case <-clock.C:
 		}
 		if !s.connected.Load() {
-			continue
-		}
-		lm, ls := s.lastMotion.Load(), s.lastSharpen.Load()
-		idle := time.Duration(time.Now().UnixNano() - lm)
-		if lm == 0 || lm <= ls || idle < 300*time.Millisecond || idle > 2*time.Second {
 			continue
 		}
 		s.mu.Lock()
@@ -1299,31 +1379,46 @@ func (s *Session) sharpenLoop() {
 		if v == nil {
 			continue
 		}
-		// Keep static-text refinement within the currently deliverable rate.
-		// A high bitrate IDR on an already full relay can delay many later frames.
-		boost := min(vs.MaxKbps, vs.Kbps+vs.Kbps/2)
-		if s.bwe != nil {
-			if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > 0 {
-				boost = min(boost, max(800, estimate*9/10))
+		seq, epoch := v.ChangeSeq(), s.repairSequence.Load()
+		if v != observed {
+			observed = v
+			sequence = 0
+			remaining = 0
+		}
+		now := time.Now()
+		if seq != sequence || epoch != repair {
+			if seq != sequence {
+				s.lastSourceChange.Store(now.UnixNano())
+				if s.detailRateUntil.Swap(0) != 0 {
+					v.SetBitrate(vs.Kbps)
+				}
 			}
+			sequence, repair = seq, epoch
+			remaining = 3
+			if vs.Detail {
+				remaining = 5
+			}
+			next = now.Add(350 * time.Millisecond)
 		}
-		if s.recentLoss() > 30 {
-			boost = min(boost, vs.Kbps)
+		if until := s.detailRateUntil.Load(); until != 0 && now.UnixNano() >= until && s.detailRateUntil.CompareAndSwap(until, 0) {
+			v.SetBitrate(vs.Kbps)
 		}
-		if boost <= 0 {
+		if now.Before(next) || seq == 0 {
 			continue
 		}
-		s.sharpenUntil.Store(time.Now().Add(400 * time.Millisecond).UnixNano())
-		s.lastSharpen.Store(lm)
-		v.SetBitrate(boost)
-		v.Keyframe()
-		time.Sleep(220 * time.Millisecond)
-		s.mu.Lock()
-		cur := s.vs.Kbps
-		same := s.video == v
-		s.mu.Unlock()
-		if same {
-			v.SetBitrate(cur)
+		if remaining > 0 {
+			s.stillBudget(v, vs)
+			v.Refine()
+			remaining--
+			next = now.Add(450 * time.Millisecond)
+			if remaining == 0 {
+				next = now.Add(3 * time.Second)
+			}
+		} else if vs.Detail {
+			// A tiny inter-frame keeps a static text reference alive in receivers
+			// which otherwise request a fresh, bandwidth-limited IDR after a pause.
+			v.Refine()
+			next = now.Add(3 * time.Second)
 		}
 	}
 }

@@ -9,7 +9,7 @@ export function videoRequest(p: ViewPrefs, hz: number, width: number, height: nu
   if (preset.edge > 0) { w = Math.min(w, preset.edge); h = Math.min(h, preset.edge); }
   if (p.quality === 'original' || p.quality === 'text') w = h = 0;
   const fps = Math.max(1, Math.min(p.fps || hz || 60, p.quality === 'text' ? 30 : 240));
-  return { w, h, fps, maxKbps: p.maxKbps || preset.kbps, cursor: view ? 'embed' : p.cursor };
+  return { w, h, fps, detail: p.quality === 'text', maxKbps: p.maxKbps || preset.kbps, cursor: view ? 'embed' : p.cursor };
 }
 
 export type PictureState = 'waiting' | 'moving' | 'quiet' | 'recovering';
@@ -33,7 +33,7 @@ export class PictureWatch {
   activity(now: number) { this.lastEvidence = now; }
   update(now: number, decodedFrames: number, incoming: boolean, sourceActive: boolean, visible: boolean): boolean {
     if (decodedFrames > 0) {
-      this.decoded = true; this.lastDecoded = now; this.attempts = 0;
+      this.decoded = true; this.lastDecoded = now; this.lastEvidence = -Infinity; this.attempts = 0;
       this.nextRequest = now + 1800; this.state = 'moving';
       // A forced, isolated refresh must not itself start another idle probe.
       if (decodedFrames > 1) this.idleChecked = false;

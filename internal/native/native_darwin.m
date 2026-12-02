@@ -169,6 +169,7 @@ typedef struct {
 @property(nonatomic) CVPixelBufferRef last;
 @property(nonatomic) BOOL hevc;
 - (void)finishedFrame;
+- (uint64_t)changeSeq;
 @property(nonatomic) BOOL stopped;
 @property(nonatomic, strong) NSError *streamError;
 @property(nonatomic, strong) dispatch_semaphore_t startSem;
@@ -178,8 +179,10 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 
 @implementation WPRVideo {
 	_Atomic int _wantKey;
+    _Atomic uint64_t _changes;
     unsigned _inFlight; // capture-queue owned
     BOOL _pending;
+    BOOL _retryScheduled;
     CMTime _pendingPTS;
     int64_t _pendingCapture;
 	uint8_t *_buf;
@@ -255,10 +258,19 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 
 - (void)encode:(CVPixelBufferRef)pb captureUs:(int64_t)cap pts:(CMTime)pts {
 	if (!self.session || self.stopped) return;
-    if (_inFlight >= 2) {
+    BOOL ready=wprVideoReady(self.handle)!=0;
+    if (_inFlight >= 2 || !ready) {
         _pending = YES;
         _pendingPTS = pts;
         _pendingCapture = cap;
+        if (!ready && !_retryScheduled) {
+            _retryScheduled=YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_MSEC),self.queue,^{
+                self->_retryScheduled=NO;
+                if(!self.stopped && self->_pending && self.last)
+                    [self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS];
+            });
+        }
         return;
     }
     _pending = NO;
@@ -278,6 +290,8 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 		if (props) atomic_store(&_wantKey, 1);
 	}
 }
+
+- (uint64_t)changeSeq {return atomic_load(&_changes);}
 
 - (void)finishedFrame {
     dispatch_async(self.queue, ^{
@@ -302,6 +316,7 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	CVPixelBufferRetain(pb);
 	if (self.last) CVPixelBufferRelease(self.last);
 	self.last = pb;
+    atomic_fetch_add(&_changes,1);
 	[self encode:pb captureUs:cap pts:pts];
 }
 
@@ -526,6 +541,16 @@ static WPRVideo *video_obj(int64_t s) {
 		if (![g_live containsObject:v]) return nil;
 	}
 	return v;
+}
+
+uint64_t wpr_video_change_seq(int64_t s) {return [video_obj(s) changeSeq];}
+
+void wpr_video_refresh(int64_t s) {
+    WPRVideo *v=video_obj(s);
+    if (!v) return;
+    dispatch_async(v.queue,^{
+        if (v.last && !v.stopped) [v encode:v.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock())];
+    });
 }
 
 void wpr_video_keyframe(int64_t s) { [video_obj(s) requestKeyframe]; }

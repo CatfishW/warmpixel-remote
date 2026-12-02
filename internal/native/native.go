@@ -71,6 +71,7 @@ func CodecSupported(c int) bool { return C.wpr_codec_supported(C.int(c)) == 1 }
 // ---- video ----
 
 type VideoConfig struct {
+	CanEncode   func() bool
 	DisplayID   uint32
 	Width       int
 	Height      int
@@ -85,6 +86,7 @@ type VideoConfig struct {
 type VideoSink func(data []byte, key bool, captureUs int64, encUs int32)
 
 type Video struct {
+	admit  func() bool
 	h      C.int64_t
 	handle cgo.Handle
 	sink   VideoSink
@@ -96,7 +98,7 @@ type Video struct {
 }
 
 func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
-	v := &Video{sink: sink}
+	v := &Video{sink: sink, admit: cfg.CanEncode}
 	v.handle = cgo.NewHandle(v)
 	c := C.wpr_video_cfg{
 		display_id: C.uint32_t(cfg.DisplayID), width: C.int32_t(cfg.Width), height: C.int32_t(cfg.Height),
@@ -116,6 +118,21 @@ func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
 	return v, nil
 }
 
+func (v *Video) ChangeSeq() uint64 {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.done {
+		return 0
+	}
+	return uint64(C.wpr_video_change_seq(v.h))
+}
+func (v *Video) Refine() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.done {
+		C.wpr_video_refresh(v.h)
+	}
+}
 func (v *Video) Keyframe() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -175,6 +192,15 @@ func wprOnVideoStopped(h C.uintptr_t, reason *C.char) {
 	if f != nil {
 		go f(text)
 	}
+}
+
+//export wprVideoReady
+func wprVideoReady(h C.uintptr_t) C.int {
+	v := cgo.Handle(h).Value().(*Video)
+	if v.admit == nil || v.admit() {
+		return 1
+	}
+	return 0
 }
 
 //export wprOnVideo

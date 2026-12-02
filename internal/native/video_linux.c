@@ -331,6 +331,8 @@ typedef struct vsess {
 	pthread_mutex_t cbmu; // callbacks vs stop
 	int stopped;
 	atomic_int want_key;
+    atomic_int want_refresh;
+    atomic_uint_fast64_t changes;
 	atomic_int new_kbps;
 	// X
 	Display *dpy;
@@ -982,7 +984,7 @@ static void *video_thread(void *arg) {
 	prctl(PR_SET_NAME, "wpr-video", 0, 0, 0);
 	int64_t period = 1000000 / s->fps;
 	int64_t next = wpr_now_us(), last_verify = next;
-	int need_full = 1;
+	int need_full = 1, pending_pixels = 0, pending_encode = 0;
 	for (;;) {
 		pthread_mutex_lock(&s->mu);
 		while (!s->stop_req && !s->kick) {
@@ -1048,15 +1050,26 @@ static void *video_thread(void *arg) {
 			s->geom_check = 1;
 			continue;
 		}
-		int want_key = atomic_load(&s->want_key);
-		if (!dirty && !cursor_dirty && !(want_key && s->have_frame)) {
-			stats(s, now);
-			continue;
-		}
-		int64_t t_conv = wpr_now_us();
-		if (dirty || cursor_dirty || !s->have_frame) {
-			if (convert(s) < 0) continue;
-		}
+        int refine = atomic_exchange(&s->want_refresh,0);
+        if(dirty || cursor_dirty) {
+            atomic_fetch_add(&s->changes,1);
+            pending_pixels=1;
+            pending_encode=1;
+        }
+        if ((atomic_load(&s->want_key) || refine) && s->have_frame) pending_encode=1;
+        int ready=0;
+        if(pending_encode) {
+            pthread_mutex_lock(&s->cbmu);
+            if(!s->stopped) ready=wprVideoReady(s->h);
+            pthread_mutex_unlock(&s->cbmu);
+        }
+        if (!ready) {stats(s,now);continue;}
+        int64_t t_conv=wpr_now_us();
+        if (pending_pixels || !s->have_frame) {
+            if(convert(s)<0)continue;
+            pending_pixels=0;
+        }
+        pending_encode=0;
 		int64_t t_enc = wpr_now_us();
 		s->st_cap += t_conv - t_grab;
 		s->st_conv += t_enc - t_conv;
@@ -1219,11 +1232,12 @@ static vsess *vfind(int64_t id) { // call with g_vmu held
 	return NULL;
 }
 
-void wpr_video_keyframe(int64_t id) {
+static void request_picture(int64_t id, int key) {
 	pthread_mutex_lock(&g_vmu);
 	vsess *s = vfind(id);
 	if (s) {
-		atomic_store(&s->want_key, 1);
+        if(key) atomic_store(&s->want_key,1);
+        else atomic_store(&s->want_refresh,1);
 		pthread_mutex_lock(&s->mu);
 		s->kick = 1; // wake the capture thread now: re-encode the last frame as an IDR
 		pthread_cond_signal(&s->cv);
@@ -1231,6 +1245,16 @@ void wpr_video_keyframe(int64_t id) {
 	}
 	pthread_mutex_unlock(&g_vmu);
 }
+
+uint64_t wpr_video_change_seq(int64_t id) {
+    pthread_mutex_lock(&g_vmu);
+    vsess *s=vfind(id);
+    uint64_t seq=s?atomic_load(&s->changes):0;
+    pthread_mutex_unlock(&g_vmu);return seq;
+}
+
+void wpr_video_refresh(int64_t id) { request_picture(id,0); }
+void wpr_video_keyframe(int64_t id) { request_picture(id,1); }
 
 void wpr_video_bitrate(int64_t id, int32_t kbps) {
 	if (kbps <= 0) return;

@@ -31,3 +31,22 @@ func TestPendingKeyframeSurvivesBackpressure(t *testing.T) {
 		t.Fatal("encoder did not recover")
 	}
 }
+
+func TestEncoderAdmissionPrecedesReferenceCreation(t *testing.T) {
+	q := newVideoQueue()
+	if !q.canEncode(true) {
+		t.Fatal("empty queue refused a capture")
+	}
+	q.offer([]byte{1}, true, 1, 0)
+	if q.canEncode(true) || q.canEncode(false) {
+		t.Fatal("full queue accepted a new raw frame")
+	}
+	frame := q.take()
+	if q.canEncode(true) || !q.canEncode(false) {
+		t.Fatal("high-delay sender did not apply backpressure")
+	}
+	q.recycle(frame)
+	if !q.canEncode(true) {
+		t.Fatal("sender did not resume capture")
+	}
+}

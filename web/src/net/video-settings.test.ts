@@ -20,3 +20,10 @@ test('an unchanged desktop gets one liveness probe until it changes', () => {
   w.activity(35900);assert.equal(w.update(36000,0,false,false,true),true);
   assert.equal(w.update(39000,0,false,false,false),false);
 });
+
+test('text preset requests source pixels and respects a lower manual frame limit', async () => {
+  const {videoRequest} = await import('./video-settings.ts');
+  const prefs = {quality:'text',fps:120,maxKbps:3000,cursor:'local'} as import('../store.ts').ViewPrefs;
+  assert.deepEqual(videoRequest(prefs,144,800,450,2,false,true),{w:0,h:0,fps:30,detail:true,maxKbps:3000,cursor:'embed'});
+  assert.equal(videoRequest({...prefs,fps:15},144,800,450,2,false,false).fps,15);
+});

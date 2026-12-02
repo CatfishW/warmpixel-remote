@@ -226,7 +226,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   }, [s, prefs.clipboard]);
   useEffect(() => {
     const f = () => pushClipboard();
-    const resume = () => { if (!document.hidden) s.refreshPicture(); };
+    const resume = () => { if (!document.hidden) s.refreshPicture(false); };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('focus', f);
     return () => { window.removeEventListener('focus', f); document.removeEventListener('visibilitychange', resume); };

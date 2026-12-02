@@ -8,6 +8,11 @@ export function useLocalCode() {
   const [feedback, setFeedback] = useState('');
   const busy = useRef(false);
   const accept = useCallback((next: LocalState) => {
+    if (next.version && next.version !== __WPR_VERSION__ && sessionStorage.getItem('wpr.uiVersionReload') !== next.version) {
+      sessionStorage.setItem('wpr.uiVersionReload', next.version);
+      location.reload();
+      return;
+    }
     update(current => !current || (next.tempRevision ?? 0) >= (current.tempRevision ?? 0) ? next : current);
   }, []);
   const refresh = useCallback(() => api<LocalState>('state').then(accept).catch((e: Error) => {
