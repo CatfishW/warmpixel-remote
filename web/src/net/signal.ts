@@ -2,6 +2,8 @@
 // and keeps the first that answers, so the connection setup path is always the
 // fastest one reachable from this network.
 
+import { probeTurn } from './turn.ts';
+
 export interface IceServerX extends RTCIceServer {
   relay?: string;
 }
@@ -107,7 +109,7 @@ export class Signal {
           continue;
         }
         sockets.push(ws);
-        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: '0.3.0' }));
+        ws.onopen = () => !settled && ws.send(JSON.stringify({ t: 'ctl', name, os, ver: '0.4.0' }));
         ws.onmessage = (ev) => {
           let m: any;
           try {
@@ -156,8 +158,6 @@ export class Signal {
     };
     this.pingTimer = window.setInterval(() => this.raw({ t: 'ping', ts: performance.now() }), 15000);
     this.raw({ t: 'ping', ts: performance.now() });
-    // Rank relay regions in the background so connecting never waits for it.
-    setTimeout(() => rankRelays(welcome.ice || []).catch(() => {}), 50);
   }
 
   raw(m: any) {
@@ -199,33 +199,14 @@ export async function rankRelays(ice: IceServerX[], timeoutMs = 2500): Promise<{
     const c = JSON.parse(sessionStorage.getItem(RELAY_CACHE) || 'null');
     if (c && Date.now() - c.at < 10 * 60_000 && c.key === key) return c.rank;
   } catch {}
-  const probes = ice.slice(0, 8).map(
-    (srv) =>
-      new Promise<{ relay: string; ms: number }>((resolve) => {
-        const t0 = performance.now();
-        const turnOnly = { ...srv, urls: (Array.isArray(srv.urls) ? srv.urls : [srv.urls]).filter((u) => u.startsWith('turn:') && u.includes('udp')) };
-        let pc: RTCPeerConnection;
-        try {
-          pc = new RTCPeerConnection({ iceServers: [turnOnly], iceTransportPolicy: 'relay' });
-        } catch {
-          resolve({ relay: srv.relay || '', ms: 1e9 });
-          return;
-        }
-        const done = (ms: number) => {
-          pc.close();
-          resolve({ relay: srv.relay || '', ms });
-        };
-        const timer = setTimeout(() => done(1e9), timeoutMs);
-        pc.onicecandidate = (e) => {
-          if (e.candidate && e.candidate.type === 'relay') {
-            clearTimeout(timer);
-            done(performance.now() - t0);
-          }
-        };
-        pc.createDataChannel('p');
-        pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => { clearTimeout(timer); done(1e9); });
-      }),
-  );
+  const probes = ice.slice(0, 8).map(async srv => {
+    const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls]).filter(u => /^turns?:/i.test(u));
+    let ms = 1e9;
+    if (urls.length) {
+      try { ms = await probeTurn([{ urls, username: srv.username, credential: srv.credential }], timeoutMs); } catch {}
+    }
+    return { relay: srv.relay || '', ms };
+  });
   const result = Promise.all(probes).then(entries => {
     const rank = entries.sort((a,b) => a.ms-b.ms);
     try { sessionStorage.setItem(RELAY_CACHE, JSON.stringify({at: Date.now(), key, rank})); } catch {}

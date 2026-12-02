@@ -10,13 +10,16 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +27,10 @@ import (
 	sig "github.com/CatfishW/warmpixel-remote/internal/signal"
 )
 
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print the server version and exit")
 	mode := flag.String("mode", "primary", "primary | edge | turn")
 	listen := flag.String("listen", "127.0.0.1:8470", "HTTP listen address (TLS is terminated by nginx)")
 	webDir := flag.String("web", "", "directory with the built web client (optional)")
@@ -38,6 +44,10 @@ func main() {
 	primary := flag.String("primary", "", "edge mode: base URL of the primary, e.g. https://remote.warmpix.com")
 	trustProxy := flag.Bool("trust-proxy", true, "trust X-Real-IP from a local reverse proxy")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	if *turnListen != "" && *publicIP != "" {
 		if *secret == "" {
@@ -51,6 +61,24 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	if invite := os.Getenv("WPR_RELAY_JOIN_TOKEN"); invite != "" {
+		if *mode != "turn" {
+			log.Fatal("WPR_RELAY_JOIN_TOKEN is supported only in standalone -mode turn")
+		}
+		_, portText, err := net.SplitHostPort(*turnListen)
+		if err != nil {
+			log.Fatal("invalid TURN listen address")
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil {
+			log.Fatal("invalid TURN listen port")
+		}
+		handler, err := sig.PrivateRelayCredentials(*publicIP, port, *secret, invite, *trustProxy)
+		if err != nil {
+			log.Fatal(err)
+		}
+		mux.Handle("/api/relay/credentials", handler)
+	}
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"ok":true,"mode":"` + *mode + `"}`))

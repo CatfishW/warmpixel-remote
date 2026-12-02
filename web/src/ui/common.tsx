@@ -87,52 +87,38 @@ export function Check({ label, checked, onChange, hint }: { label: string; check
 const FPS_PRESETS = [0, 30, 60, 90, 120, 144, 165, 240];
 
 /** Frame-rate picker: presets plus a free value (1–240). */
-export function FpsPicker({ value, onChange, variant = 'seg' }: { value: number; onChange: (fps: number) => void; variant?: 'seg' | 'btns' }) {
+export function FpsPicker({ value, onChange }: { value: number; onChange: (fps: number) => void }) {
   const custom = !FPS_PRESETS.includes(value);
   const commit = (raw: string) => {
     const n = Math.round(Number(raw));
     if (Number.isFinite(n) && n >= 1) onChange(Math.min(240, n));
   };
-  const input = (
-    <label class="row fps-custom" style={{ gap: 6 }} title="1–240，超过屏幕刷新率时按屏幕上限">
-      <span class="small dim">自定义</span>
-      <input
-        class="input mono"
-        type="number"
-        min={1}
-        max={240}
-        step={1}
-        inputMode="numeric"
-        style={{ width: 84, minHeight: 36, padding: '4px 8px', outline: custom ? '3px solid var(--sage)' : undefined }}
-        value={custom ? value : ''}
-        placeholder={String(value)}
-        onKeyDown={(e) => e.key === 'Enter' && commit((e.target as HTMLInputElement).value)}
-        onBlur={(e) => (e.target as HTMLInputElement).value && commit((e.target as HTMLInputElement).value)}
-      />
-      <span class="small dim">fps</span>
-    </label>
-  );
-  if (variant === 'btns')
-    return (
-      <div class="row wrap">
-        {FPS_PRESETS.map((f) => (
-          <button class={`btn ${value === f ? 'active' : ''}`} onClick={() => onChange(f)}>
-            {f || '自动'}
-          </button>
-        ))}
-        {input}
-      </div>
-    );
   return (
-    <div class="row wrap" style={{ gap: 8 }}>
-      <div class="seg">
-        {FPS_PRESETS.map((f) => (
-          <button class={value === f ? 'on' : ''} onClick={() => onChange(f)}>
-            {f || '自动'}
+    <div class="fps-picker">
+      <div class="seg fps-presets" role="group" aria-label="预设帧率">
+        {FPS_PRESETS.map((fps) => (
+          <button key={fps} type="button" class={value === fps ? 'on' : ''} aria-pressed={value === fps} onClick={() => onChange(fps)}>
+            {fps || '自动'}
           </button>
         ))}
       </div>
-      {input}
+      <label class="row fps-custom" title="1–240，超过屏幕刷新率时按屏幕上限">
+        <span class="small dim">自定义</span>
+        <input
+          class="input mono"
+          type="number"
+          min={1}
+          max={240}
+          step={1}
+          inputMode="numeric"
+          style={{ width: 84, minHeight: 36, padding: '4px 8px', outline: custom ? '3px solid var(--sage)' : undefined }}
+          value={custom ? value : ''}
+          placeholder="1–240"
+          onKeyDown={(e) => e.key === 'Enter' && commit((e.target as HTMLInputElement).value)}
+          onBlur={(e) => (e.target as HTMLInputElement).value && commit((e.target as HTMLInputElement).value)}
+        />
+        <span class="small dim">fps</span>
+      </label>
     </div>
   );
 }

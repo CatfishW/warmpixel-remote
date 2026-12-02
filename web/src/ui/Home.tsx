@@ -9,6 +9,7 @@ import { setSound, sfx, soundOn } from './fx/sound.ts';
 import { Device, ViewPrefs, fmtId, loadDevices, removeDevice, savePrefs, syncAccount, syncDevices, upsertDevice } from '../store.ts';
 import { api, events, isLocal, LocalState } from '../local.ts';
 import { appUpdates, copyText } from '../native.ts';
+import { Relays } from './Relays.tsx';
 import { AccountModal } from './Account.tsx';
 import { accountDevices, AccountDevice, loadAccount } from '../net/account.ts';
 import { AppUpdateBanner, AppUpdateRow, HostUpdateRow } from './Updates.tsx';
@@ -482,6 +483,7 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
   const [p, set] = useState(prefs);
   const [host, setHost] = useState<LocalState | null>(null);
   const [perm, setPerm] = useState('');
+  const [relaysOpen, setRelaysOpen] = useState(false);
   const [server, setServer] = useState(localStorage.getItem('wpr.server') || '');
   const [tp, setTp] = useState<ThemePref>(themePref());
   const [snd, setSnd] = useState(soundOn());
@@ -495,9 +497,10 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
     savePrefs(n);
   };
   const hostSet = (body: any) => api<LocalState>('settings', body).then(setHost);
+  if (relaysOpen) return <Relays back={() => setRelaysOpen(false)} close={onClose} />;
   return (
     <Modal title="设置" onClose={onClose} wide>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 26 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: 26 }}>
         <div>
           <div class="eyebrow" style={{ marginBottom: 10 }}>
             外观与声音
@@ -535,7 +538,11 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
           <Check label="Mac 控制 Windows 时 ⌘ 与 Ctrl 互换" checked={p.macToWin} onChange={(v) => upd({ macToWin: v })} />
           <Check label="显示性能浮层" checked={p.stats} onChange={(v) => upd({ stats: v })} />
           <div class="field" style={{ marginTop: 12 }}>
-            <label>自定义服务器（留空用默认）</label>
+            <label>网络连接</label>
+            <button class="btn" onClick={() => setRelaysOpen(true)}>我的中继</button>
+          </div>
+          <div class="field">
+            <label>信令服务器（留空使用默认）</label>
             <input class="input" placeholder="https://remote.example.com" value={server} onInput={(e) => setServer((e.target as HTMLInputElement).value)} onBlur={() => (server ? localStorage.setItem('wpr.server', server) : localStorage.removeItem('wpr.server'))} />
           </div>
           {appUpdates() && (

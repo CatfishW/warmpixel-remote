@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"github.com/CatfishW/warmpixel-remote/internal/autostart"
 	"github.com/CatfishW/warmpixel-remote/internal/host"
 	"github.com/CatfishW/warmpixel-remote/internal/native"
+	"github.com/CatfishW/warmpixel-remote/internal/relay"
 	"github.com/CatfishW/warmpixel-remote/internal/webui"
 )
 
@@ -98,6 +100,46 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 			"account":  map[string]any{"user": st.AccountUser, "linked": a.AccountLinked()},
 		}
 	}
+	api("relays", func(w http.ResponseWriter, r *http.Request) {
+		// The event stream accepts a query token. This credential-bearing API
+		// requires the local application header and is never part of /state.
+		if r.Header.Get("X-WPR-Token") == "" {
+			http.Error(w, "local client required", http.StatusForbidden)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			cfg, err := a.RelaySettings.Read()
+			if err != nil {
+				http.Error(w, "无法读取中继设置", 500)
+				return
+			}
+			writeJSON(w, cfg)
+		case http.MethodPost:
+			var next relay.Settings
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&next) != nil {
+				http.Error(w, "无效的中继设置", 400)
+				return
+			}
+			if err := next.Validate(); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			saved, err := a.RelaySettings.Save(next)
+			if errors.Is(err, relay.ErrConflict) {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+			if err != nil {
+				http.Error(w, "无法保存中继设置", 500)
+				return
+			}
+			writeJSON(w, saved)
+		default:
+			w.Header().Set("Allow", "GET, POST")
+			http.Error(w, "method not allowed", 405)
+		}
+	})
 	api("state", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, state()) })
 	upd.onChg = func() { uiBroadcast(host.Event{Type: "update"}) }
 	// 检查更新 / 立即更新 from the settings page.

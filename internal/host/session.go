@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"github.com/CatfishW/warmpixel-remote/internal/native"
 	"github.com/CatfishW/warmpixel-remote/internal/opus"
 	"github.com/CatfishW/warmpixel-remote/internal/pake"
+	"github.com/CatfishW/warmpixel-remote/internal/relay"
 	"github.com/CatfishW/warmpixel-remote/internal/runtimecore"
 )
 
@@ -59,16 +61,18 @@ type videoState struct {
 }
 
 type Session struct {
-	a    *Agent
-	id   string
-	ctl  string
-	name string
-	os   string
-	ip   string
-	kind string
-	isk  []byte
-	caps caps
-	ctlY []byte
+	relayName     string
+	relayFallback bool
+	a             *Agent
+	id            string
+	ctl           string
+	name          string
+	os            string
+	ip            string
+	kind          string
+	isk           []byte
+	caps          caps
+	ctlY          []byte
 
 	api    *webrtc.API
 	pc     *webrtc.PeerConnection
@@ -305,7 +309,21 @@ func (s *Session) start() error {
 	if err := s.buildAPI(); err != nil {
 		return err
 	}
-	pc, err := s.api.NewPeerConnection(webrtc.Configuration{ICEServers: s.a.ICEServers(), BundlePolicy: webrtc.BundlePolicyMaxBundle})
+	cfg, err := s.a.RelaySettings.Read()
+	if err != nil {
+		return errors.New("本机中继设置读取失败")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	route, err := relay.Resolve(ctx, cfg, s.a.ICEServers())
+	if err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return errors.New("session closed")
+	}
+	s.relayName, s.relayFallback = route.Name, route.UsedFallback
+	pc, err := s.api.NewPeerConnection(webrtc.Configuration{ICEServers: route.Servers, ICETransportPolicy: route.Policy, BundlePolicy: webrtc.BundlePolicyMaxBundle})
 	if err != nil {
 		return err
 	}
@@ -1074,6 +1092,16 @@ func (s *Session) statsLoop() {
 			st["encMs"] = float64(e) / float64(f) / 1000
 			st["hostMs"] = float64(c) / float64(f) / 1000
 			st["sendMs"] = float64(tx) / float64(f) / 1000
+		}
+		if (s.relayName != "" || s.relayFallback) && s.pc.SCTP() != nil {
+			transport := s.pc.SCTP().Transport()
+			if transport != nil && transport.ICETransport() != nil {
+				pair, _ := transport.ICETransport().GetSelectedCandidatePair()
+				if pair != nil && pair.Local != nil && pair.Local.Typ == webrtc.ICECandidateTypeRelay {
+					st["relayName"] = s.relayName
+					st["relayFallback"] = s.relayFallback
+				}
+			}
 		}
 		st["queueDrops"] = drops
 		s.sendCtl(st)

@@ -12,6 +12,10 @@ Both UDP and TCP listeners require expiring TURN credentials for media allocatio
 
 A local reverse proxy terminates TLS. It must overwrite client-supplied forwarding headers and bind the backend to loopback. Run the service under the included systemd unit and drop-in. These controls protect local services and bound process resources. Volumetric attacks that fill the upstream link require mitigation by its network provider.
 
+## Personal relays
+
+An operator can enable invite-only credential issuance on a standalone TURN node. The enrollment code is distinct from the TURN signing secret. The endpoint accepts a bearer token over HTTPS, issues 12-hour TURN credentials, disables response caching and applies origin checks and bounded request limits. Adding a node affects the local device. Credentials are excluded from the device vault and are never advertised to other controllers. See [personal relay setup](docs/PERSONAL-RELAYS.md).
+
 ## Updates
 
 Desktop clients and the current Android app verify a detached Ed25519 signature over the exact manifest bytes, then check the listed package size and SHA-256 digest. macOS also verifies the previous install's team and bundle identifier. Android checks the APK signer during installation and shows the installer confirmation required by the OS. iOS native distribution uses Apple signing and TestFlight or the App Store. Operator keys are stored outside the repository.

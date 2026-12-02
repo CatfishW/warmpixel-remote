@@ -43,7 +43,7 @@ export function DisplayPanel({ s, hello, prefs, setPrefs }: { s: RemoteSession; 
       </div>
       <div class="field">
         <label>帧率</label>
-        <FpsPicker variant="btns" value={prefs.fps} onChange={(fps) => setPrefs({ fps })} />
+        <FpsPicker value={prefs.fps} onChange={(fps) => setPrefs({ fps })} />
       </div>
       <div class="field">
         <label>码率上限：{prefs.maxKbps ? (prefs.maxKbps / 1000).toFixed(0) + ' Mbps' : '自动'}</label>

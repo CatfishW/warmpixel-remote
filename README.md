@@ -14,14 +14,18 @@
 2. 在另一台设备打开主控，输入被控端显示的九位设备代码和临时验证码。仅在自己的设备上勾选“记住这台设备”。
 3. 高刷新率显示器可以在画面设置中选择“自动”帧率，也可以指定目标帧率。自动画质会在持续超出每帧时间预算时降低分辨率。打开统计面板，可分别观察解码帧率、网络 RTT、采集到发送的耗时及丢帧。
 
-| 平台 | 主控 | 被控 | 0.3.0 获取与更新 |
+| 平台 | 主控 | 被控 | 获取与更新 |
 | --- | --- | --- | --- |
 | macOS 13+，Apple Silicon | 支持 | ScreenCaptureKit / VideoToolbox | Apple 已公证的 Developer ID 签名 App，支持桌面自动更新 |
 | Windows 10 2004+ / 11，x64、ARM64 | 支持 | DXGI / Media Foundation | 对应架构的 EXE，支持桌面自动更新 |
 | Linux x86_64，Ubuntu 22.04 / 24.04 | 支持 | X11 / FFmpeg | 按发行版选择 tar.gz，支持桌面自动更新 |
 | Android 7+ | 支持 | — | 同一发布证书的 APK，更新安装由系统确认 |
-| iPhone / iPad，iOS 16+ | 支持 | — | Safari 网页版可直接使用。原生版本 0.3.0（300）已上传 TestFlight |
+| iPhone / iPad，iOS 16+ | 支持 | — | Safari 网页版可直接使用。原生版本通过 TestFlight 分发 |
 | 桌面浏览器 | 支持 | — | HTTPS 网页，打开即加载已发布版本 |
+
+## 我的中继
+
+在 **设置 → 网络连接 → 我的中继** 添加自己的 Warmpixel 节点或标准 TURN 服务器。私有节点支持加入码，标准 TURN 支持 UDP、TCP 和 TLS。可以测试真实 TURN 分配、切换节点、选择直连或强制中继，并控制是否回退。原有设备代码和配对继续可用。[加入与部署指南](docs/PERSONAL-RELAYS.md)
 
 ## 帧从哪里经过
 

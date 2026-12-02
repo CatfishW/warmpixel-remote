@@ -33,7 +33,8 @@ if [[ $platform == iphoneos ]]; then
     trap 'rm -rf "$stage"' EXIT
     mkdir "$stage/Payload"
     ditto "$root/dist/ios/WarmpixelRemote.xcarchive/Products/Applications/Warmpixel Remote.app" "$stage/Payload/Warmpixel Remote.app"
-    (cd "$stage" && COPYFILE_DISABLE=1 zip -qr "$root/dist/ios/WarmpixelRemote-$v-ios-unsigned.ipa" Payload)
+    (cd "$stage" && COPYFILE_DISABLE=1 zip -qr app.ipa Payload)
+    mv "$stage/app.ipa" "$root/dist/ios/WarmpixelRemote-$v-ios-unsigned.ipa"
   fi
 else
   xcodebuild -project WarmpixelRemote.xcodeproj -scheme WarmpixelRemote -configuration Debug \

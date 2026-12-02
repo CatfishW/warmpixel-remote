@@ -5,6 +5,8 @@ import initClient, { Handshake, BrowserPeer, AdaptiveVideo } from '../generated/
 import wasmURL from '../generated/client_bg.wasm?url';
 import type { MotionKind } from '../input/proto.ts';
 import { Signal, rankRelays, pickIce } from './signal.ts';
+import { readRelaySettings } from './relay-store.ts';
+import { routeFor } from './relay-route.ts';
 import { loadAccount } from './account.ts';
 
 export type SessionState = 'connecting' | 'knocking' | 'waiting' | 'verifying' | 'negotiating' | 'connected' | 'closed';
@@ -137,7 +139,10 @@ export class RemoteSession extends EventTarget {
   private setupTimer = 0;
   private sampling = false;
   private askOnly = false;
-  private iceServers: RTCIceServer[] = [];
+  private routeTask?: Promise<Awaited<ReturnType<typeof routeFor>> | null>;
+  private routeAbort = new AbortController();
+  private relayName = '';
+  private relayFallback = false;
   private pendingIce: RTCIceCandidateInit[] = [];
   private statsTimer = 0;
   private pingTimer = 0;
@@ -172,28 +177,29 @@ export class RemoteSession extends EventTarget {
     this.fire('error', msg);
   }
 
-  forceRelay = (() => {
-    try {
-      return !!JSON.parse(localStorage.getItem('wpr.prefs') || '{}').forceRelay;
-    } catch {
-      return false;
-    }
-  })();
-
   async start(cred: Credentials, name: string, caps: Caps) {
-    const w = this.sig.welcome!;
-    // Use the background ranking if it is ready; never hold the connection for it.
-    const ice = w.ice || []; // a self-hosted server may run without TURN relays
+    const ice = this.sig.welcome?.ice || [];
+    const signal = this.routeAbort.signal;
+    this.routeTask = readRelaySettings().then(cfg => routeFor(cfg, ice, signal)).then(route => {
+      if (!route.name && route.servers.length) {
+        // System relays are probed only when the selected route permits them.
+        void rankRelays(ice).then(rank => {
+          if (!this.pc && !signal.aborted) route.servers = pickIce(ice, rank);
+        }).catch(() => {});
+      }
+      return route;
+    }).catch(e => {
+      if (!signal.aborted) {
+        if (this.sid) this.sig.send(this.hostId, { k: 'bye', s: this.sid });
+        this.fail(String(e?.message || e));
+      }
+      return null;
+    });
     await initClient({ module_or_path: wasmURL });
     if (this.state === 'closed') return;
     this.auth = new Handshake(this.hostId);
     this.adaptation = new AdaptiveVideo();
     this.sid = this.auth.id;
-    this.iceServers = pickIce(ice, []);
-    void rankRelays(ice).then(rank => {
-      if (!this.pc) this.iceServers = pickIce(ice, rank);
-    }).catch(() => {});
-    this.mark('ice-ready');
     this.offs.push(
       this.sig.on('from', (m) => m.from === this.hostId && m.body?.s === this.sid && this.onSignal(m.body)),
       this.sig.on('err', (m) => {
@@ -249,7 +255,7 @@ export class RemoteSession extends EventTarget {
         else if (this.pendingIce.length < 128) this.pendingIce.push(b.c);
         break;
       case 'bye':
-        if (this.state !== 'closed') this.fail(b.reason === 'controller left' ? '已断开' : '对方结束了远控');
+        if (this.state !== 'closed') this.fail(b.reason === 'host relay unavailable' ? '对方设备配置的中继不可用' : b.reason === 'controller left' ? '已断开' : '对方结束了远控');
         break;
     }
   }
@@ -274,12 +280,17 @@ export class RemoteSession extends EventTarget {
       this.fail('无效的加密连接请求');
       return;
     }
-    const peer = new BrowserPeer(this.auth, sdp, mac, { iceServers: this.iceServers,
-      bundlePolicy: 'max-bundle', iceTransportPolicy: this.forceRelay ? 'relay' : 'all' });
+    this.set('negotiating');
+    const route = await this.routeTask;
+    if (!route || !this.auth || this.routeAbort.signal.aborted) return;
+    this.relayName = route.name;
+    this.relayFallback = route.fallback;
+    this.mark(route.fallback ? 'ice-system-fallback' : 'ice-ready');
+    const peer = new BrowserPeer(this.auth, sdp, mac, { iceServers: route.servers,
+      bundlePolicy: 'max-bundle', iceTransportPolicy: route.force ? 'relay' : 'all' });
     this.peer = peer;
     this.auth.free();
     this.auth = null;
-    this.set('negotiating');
     this.armTimeout(25000, '连接超时（无法打通网络）');
     this.mark('offer');
     const pc = this.pc = peer.connection;
@@ -464,9 +475,13 @@ export class RemoteSession extends EventTarget {
       if (pair.currentRoundTripTime != null) this.stats.rtt = Math.round(pair.currentRoundTripTime * 1000 * 10) / 10;
       const lc = r.get(pair.localCandidateId);
       const rc = r.get(pair.remoteCandidateId);
-      const relayed = lc?.candidateType === 'relay' || rc?.candidateType === 'relay';
+      const remoteName = typeof this.hstats?.relayName === 'string' ? this.hstats.relayName : '';
+      const relayed = lc?.candidateType === 'relay' || rc?.candidateType === 'relay' || !!remoteName || this.hstats?.relayFallback === true;
       const lan = lc?.candidateType === 'host' && rc?.candidateType === 'host';
-      this.stats.path = relayed ? '中转' : lan ? 'P2P · 局域网' : 'P2P 直连';
+      const name = lc?.candidateType === 'relay' ? this.relayName : '';
+      const fallback = (lc?.candidateType === 'relay' && this.relayFallback) || this.hstats?.relayFallback === true;
+      const label = name || remoteName || (fallback ? '系统备用' : '');
+      this.stats.path = relayed ? (label ? '中转 · ' + label : '中转') : lan ? 'P2P · 局域网' : 'P2P 直连';
     }
     const h = this.hstats || {};
     this.stats.hostEncMs = h.encMs ? Math.round(h.encMs * 10) / 10 : 0;
@@ -488,6 +503,8 @@ export class RemoteSession extends EventTarget {
     this.offs.forEach((f) => f());
     clearTimeout(this.setupTimer);
     this.pc = null;
+    this.routeAbort.abort();
+    this.routeTask = undefined;
     this.peer?.free();
     this.peer = null;
     this.auth?.free();

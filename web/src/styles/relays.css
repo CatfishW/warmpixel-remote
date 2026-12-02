@@ -1,0 +1,37 @@
+.relay-manager, .relay-editor, .relay-provider { display: grid; gap: 16px; min-width: 0; }
+.relay-group-head, .relay-actions, .relay-editor-actions, .relay-remove {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.relay-group-head { justify-content: space-between; }
+.relay-field, .relay-label { font-size: 14px; color: var(--ink-2); }
+.relay-field { display: grid; gap: 4px; min-width: 0; }
+.relay-field > .input { width: calc(100% - 2 * var(--u)); min-width: 0; font-size: 18px; }
+.relay-list { margin: var(--u); padding: 0; border: 0; box-shadow: var(--frame); min-inline-size: 0; }
+.relay-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 8px; padding: 10px 12px; background: var(--card);
+}
+.relay-row + .relay-row { border-top: var(--u) solid var(--line); }
+.relay-row.chosen { background: var(--sage-3); }
+.relay-choice { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 160px; cursor: var(--cur-hand); }
+.relay-choice input {
+  appearance: none; margin: 0; width: 16px; height: 16px; flex: none;
+  border: 2px solid var(--ink-2); border-radius: 0; background: var(--card);
+}
+.relay-choice input:checked { border-color: var(--sage-ink); background: var(--sage); box-shadow: inset 0 0 0 2px var(--card); }
+@media (forced-colors: active) { .relay-choice input { appearance: auto; } }
+.relay-choice > span { min-width: 0; }
+.relay-choice strong { display: block; font-weight: normal; color: var(--ink); overflow-wrap: anywhere; }
+.relay-choice small { display: block; font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+.relay-endpoint { display: grid; grid-template-columns: minmax(0, 1fr) 96px; gap: 12px; }
+.relay-editor-actions > .primary { margin-inline-start: auto; }
+.relay-result { font-size: 14px; overflow-wrap: anywhere; flex-basis: 100%; }
+.relay-result.ok { color: var(--sage-ink); }
+.relay-result.error, .relay-delete { color: var(--clay); }
+.relay-delete { border: 0; background: transparent; font: inherit; font-size: 14px; justify-self: start; padding: 4px; }
+.relay-remove { font-size: 14px; }
+.relay-manager { container: relay-panel / inline-size; }
+@container relay-panel (max-width: 20em) {
+  .relay-editor-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .relay-editor-actions > .primary { grid-column: 1 / -1; margin-inline-start: var(--u); }
+}

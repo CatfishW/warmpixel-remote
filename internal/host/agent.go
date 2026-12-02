@@ -9,9 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/CatfishW/warmpixel-remote/internal/secureurl"
 	"log"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,6 +21,8 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/CatfishW/warmpixel-remote/internal/pake"
+	"github.com/CatfishW/warmpixel-remote/internal/relay"
+	"github.com/CatfishW/warmpixel-remote/internal/secureurl"
 )
 
 // Version is set at build time (-X github.com/CatfishW/warmpixel-remote/internal/host.Version=…) from the VERSION file.
@@ -39,8 +41,9 @@ type Event struct {
 }
 
 type Agent struct {
-	Cfg    *Config
-	Events chan Event
+	RelaySettings *relay.Store
+	Cfg           *Config
+	Events        chan Event
 
 	mu         sync.Mutex
 	ws         *websocket.Conn
@@ -118,7 +121,7 @@ type knock struct {
 
 func NewAgent(cfg *Config) *Agent {
 	return &Agent{
-		Cfg: cfg, Events: make(chan Event, 64),
+		Cfg: cfg, RelaySettings: relay.NewStore(filepath.Dir(cfg.path)), Events: make(chan Event, 64),
 		pending: map[string]*knock{}, sessions: map[string]*Session{}, asks: map[string]chan bool{},
 	}
 }
@@ -526,7 +529,11 @@ func (a *Agent) onConfirm(from string, b *body) {
 	a.emit(Event{Type: "session", Session: b.S, Name: k.name, OS: k.os, IP: k.ip, Detail: b.Kind})
 	if err := s.start(); err != nil {
 		log.Printf("session %s start: %v", b.S[:8], err)
-		s.Close("start failed")
+		if errors.Is(err, relay.ErrUnavailable) {
+			s.Close("host relay unavailable")
+		} else {
+			s.Close("start failed")
+		}
 	}
 }
 

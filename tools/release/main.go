@@ -77,6 +77,8 @@ func loadKey() ed25519.PrivateKey {
 
 // Package file names (as collect-release.sh names them) → manifest platform keys.
 var platforms = map[string]string{
+	"wpr-server-linux-amd64":                          "relay-linux-amd64",
+	"wpr-server-linux-arm64":                          "relay-linux-arm64",
 	"Warmpixel-Remote-macos-arm64.zip":                "darwin-arm64",
 	"WarmpixelRemote-amd64.exe":                       "windows-amd64",
 	"WarmpixelRemote-arm64.exe":                       "windows-arm64",

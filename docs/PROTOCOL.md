@@ -84,3 +84,9 @@ access = HMAC(master, "host-access")  → 登录同账号的被控端接受它�
 | `POST /api/account/logout`、`POST /api/account/delete` | 退出 / 删除账号 |
 
 被控端在信令 `host` 消息里带 `acct`（token），服务器据此把设备挂到账号下；连接时主控端额外附带 `{kind:"acct", y}`，口令为 `access`，所以只有知道账号密码的客户端能免码进入。删除采用墓碑（`deleted: {id: 时间}`）同步，按 `last` 新者为准合并。
+
+## 私有中继凭据
+
+独立 `-mode turn` 服务可以用 `WPR_RELAY_JOIN_TOKEN` 启用 `POST /api/relay/credentials`。客户端通过 HTTPS 在 Authorization Bearer 请求头携带加入码。服务返回 `ice[]` 与 Unix 秒数 `expires`，授权失败返回 401。此请求不含设备代码、配对密钥或账号令牌。无加入码的 Warmpixel 站点继续通过现有匿名 `ctl → welcome` 提供中继列表。
+
+选中的私有服务器只改变本设备创建 WebRTC 连接时的 ICE 配置。在认证的数据通道内，被控端可通过 `hstats.relayName` 报告已选中的本地中继；只有实际选中备用中继时才报告 `relayFallback`。
