@@ -1,0 +1,16 @@
+/* Menu-bar popover (desktop app). Compact, same warm-pixel language. */
+html.tray-mode, html.tray-mode body { overflow: hidden; background: var(--paper); background-image: none; }
+.tray { padding: 14px 14px 12px; font-size: 14px; user-select: none; -webkit-user-select: none; }
+.tray-head { margin-bottom: 6px; }
+.tray-title { font-size: 18px; line-height: 1; }
+.tray-title b { font-weight: normal; color: var(--sage); }
+.tray-status { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 8px; background: var(--card);
+  box-shadow: 0 -3px 0 0 var(--ink), 0 3px 0 0 var(--ink), -3px 0 0 0 var(--ink), 3px 0 0 0 var(--ink); margin: 3px; }
+.tray-status.live { background: var(--butter-3); }
+.tray-label { font-size: 12px; color: var(--ink-2); letter-spacing: .08em; margin: 12px 0 4px; }
+.tray .readout.tray-code { font: inherit; font-size: 24px; letter-spacing: .1em; padding: 6px 8px; border: 0; color: var(--ink); text-align: center; }
+.tray .btn.icon-only { width: 38px; min-height: 38px; }
+.tray-row { padding: 6px 4px; border-bottom: 1px dashed var(--paper-dot); gap: 8px; }
+.tray-dev { width: 100%; background: none; border: 0; color: inherit; cursor: pointer; font: inherit; text-align: left; }
+.tray-dev:hover { background: var(--sage-3); color: var(--sage-ink); }
+.tray-actions { margin-top: 12px; gap: 2px; }

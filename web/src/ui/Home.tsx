@@ -1,0 +1,614 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { Icon, Mark } from './icons.tsx';
+import { Check, FpsPicker, Modal, toast } from './common.tsx';
+import { HeroScene } from './fx/HeroScene.tsx';
+import { CodeInput, Decode, EmptyDevicesArt, GetAppArt, floatText } from './fx/bits.tsx';
+import { stagger, takeReturning } from './fx/motion.ts';
+import { resolvedTheme, setTheme, themePref, ThemePref } from './fx/theme.ts';
+import { setSound, sfx, soundOn } from './fx/sound.ts';
+import { Device, ViewPrefs, fmtId, loadDevices, removeDevice, savePrefs, syncAccount, syncDevices, upsertDevice } from '../store.ts';
+import { api, events, isLocal, LocalState } from '../local.ts';
+import { appUpdates, copyText } from '../native.ts';
+import { AccountModal } from './Account.tsx';
+import { accountDevices, AccountDevice, loadAccount } from '../net/account.ts';
+import { AppUpdateBanner, AppUpdateRow, HostUpdateRow } from './Updates.tsx';
+import type { Signal } from '../net/signal.ts';
+import type { Credentials } from '../net/session.ts';
+
+interface Props {
+  sig: Signal | null;
+  sigError: string;
+  prefs: ViewPrefs;
+  setPrefs: (p: ViewPrefs) => void;
+  connect: (id: string, cred: Credentials, remember: boolean, mode?: '' | 'terminal') => void;
+  busy: string;
+}
+
+const OS_LABEL: Record<string, string> = { darwin: 'macOS', windows: 'Windows', linux: 'Linux', ios: 'iOS', android: 'Android' };
+
+let booted = false; // the logo assembles only on the very first paint of the app
+
+function useTheme(): ['light' | 'dark', () => void] {
+  const [t, setT] = useState(resolvedTheme());
+  useEffect(() => {
+    const f = () => setT(resolvedTheme());
+    window.addEventListener('wpr-theme', f);
+    return () => window.removeEventListener('wpr-theme', f);
+  }, []);
+  return [t, () => setTheme(t === 'dark' ? 'light' : 'dark')];
+}
+
+export function Home(p: Props) {
+  const [devices, setDevices] = useState<Device[]>(loadDevices());
+  useEffect(() => {
+    const on = (e: any) => setDevices(e.detail);
+    window.addEventListener('wpr-devices', on);
+    syncDevices();
+    return () => window.removeEventListener('wpr-devices', on);
+  }, []);
+  const [online, setOnline] = useState<Record<string, boolean>>({});
+  const [code, setCode] = useState('');
+  const [pw, setPw] = useState('');
+  const [remember, setRemember] = useState(true);
+  const [settings, setSettings] = useState(false);
+  const [acctOpen, setAcctOpen] = useState(false);
+  const [acct, setAcct] = useState(loadAccount());
+  const [acctDevs, setAcctDevs] = useState<AccountDevice[]>([]);
+  const [selfId, setSelfId] = useState('');
+  useEffect(() => {
+    const on = (e: any) => setAcct(e.detail);
+    window.addEventListener('wpr-account', on);
+    if (isLocal()) api<LocalState>('state').then((s) => setSelfId(s.id)).catch(() => {});
+    return () => window.removeEventListener('wpr-account', on);
+  }, []);
+  // Signed in: sync the encrypted device list, and list the computers of this account.
+  useEffect(() => {
+    if (!acct) {
+      setAcctDevs([]);
+      return;
+    }
+    syncAccount().catch(() => {});
+    const tick = () => accountDevices().then(setAcctDevs);
+    tick();
+    const t = setInterval(tick, 15000);
+    return () => clearInterval(t);
+  }, [acct?.user, acct?.token]);
+  const pwRef = useRef<HTMLInputElement>(null);
+  const [intro] = useState(() => (takeReturning() ? 'from-session' : booted ? '' : ((booted = true), 'boot')));
+  const [theme, toggleTheme] = useTheme();
+  const [favPop, setFavPop] = useState('');
+
+  useEffect(() => {
+    if (!p.sig || devices.length === 0) return;
+    const ids = devices.map((d) => d.id);
+    const tick = () => p.sig!.query(ids).then(setOnline);
+    tick();
+    const t = setInterval(tick, 15000);
+    return () => clearInterval(t);
+  }, [p.sig, devices.length]);
+
+  const digits = code.replace(/\D/g, '');
+  const go = (ask = false, mode: '' | 'terminal' = '') => {
+    if (digits.length !== 9) {
+      toast('请输入 9 位设备代码', 'err');
+      return;
+    }
+    const known = devices.find((d) => d.id === digits);
+    if (!ask && !pw && !known?.pairing) {
+      toast('请输入验证码，或使用"请求控制"', 'err');
+      pwRef.current?.focus();
+      return;
+    }
+    p.connect(digits, ask ? { ask: true } : { password: pw || undefined, pairing: known?.pairing }, remember, mode);
+  };
+  // Terminal-only connection from a saved device (pairing) or the form.
+  const termTo = (d: Device) => {
+    if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true, 'terminal');
+    else if (acctIds.has(d.id)) p.connect(d.id, {}, true, 'terminal');
+    else {
+      setCode(fmtId(d.id));
+      toast('输入验证码后点「终端连接」');
+      setTimeout(() => pwRef.current?.focus(), 0);
+    }
+  };
+  const quick = (d: Device) => {
+    if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true);
+    else if (acctIds.has(d.id)) p.connect(d.id, {}, true); // same account: no code needed
+    else {
+      setCode(fmtId(d.id));
+      setTimeout(() => pwRef.current?.focus(), 0);
+    }
+  };
+  // The menu-bar popover asks the main window to connect / open settings.
+  useEffect(() => {
+    const qc = (e: any) => {
+      const d = loadDevices().find((x) => x.id === e.detail);
+      if (d) quick(d);
+      else setCode(fmtId(String(e.detail || '')));
+    };
+    const os = () => setSettings(true);
+    window.addEventListener('wpr-quick-connect', qc);
+    window.addEventListener('wpr-open-settings', os);
+    return () => {
+      window.removeEventListener('wpr-quick-connect', qc);
+      window.removeEventListener('wpr-open-settings', os);
+    };
+  });
+  const acctIds = new Set(acctDevs.map((d) => d.id));
+  const acctOnline: Record<string, boolean> = Object.fromEntries(acctDevs.map((d) => [d.id, d.online]));
+  const acctById = Object.fromEntries(acctDevs.map((a) => [a.id, a]));
+  const merged: Device[] = [
+    // Fill a saved entry's missing name/OS from the account's live listing.
+    ...devices.map((d) => (acctById[d.id] && !d.name ? { ...d, name: acctById[d.id].name, os: d.os || acctById[d.id].os } : d)),
+    ...acctDevs.filter((a) => a.id !== selfId && !devices.some((d) => d.id === a.id)).map((a) => ({ id: a.id, name: a.name, os: a.os, last: a.seen * 1000 }) as Device),
+  ].filter((d) => d.id !== selfId || !acctIds.has(d.id));
+  const isOn = (id: string) => online[id] ?? acctOnline[id] ?? false;
+  const sorted = merged.sort((a, b) => Number(!!b.fav) - Number(!!a.fav) || Number(isOn(b.id)) - Number(isOn(a.id)) || b.last - a.last);
+
+  return (
+    <div class={`screen home dither-in ${intro}`}>
+      <div class="home-wrap">
+        <header class="hero">
+          <HeroScene />
+          <div class="hero-top">
+            <div class="brand">
+              <Mark size={48} anim={intro === 'boot'} />
+              <div>
+                <div class="wordmark">
+                  Warmpixel <b>Remote</b>
+                </div>
+                <div class="small dim hero-sub">P2P 远程控制 · 全平台 · 端到端加密</div>
+              </div>
+            </div>
+            <div class="row hero-tools">
+              <span class="status-chip small" title={p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…'}>
+                <span class={`lamp ${p.sig ? 'on' : p.sigError ? 'off' : 'wait'}`} />
+                <span class="status-text">{p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…'}</span>
+              </span>
+              <button class={`btn sm acct-btn ${acct ? 'active' : ''}`} title={acct ? '我的账号 · 设备自动同步' : '登录 / 注册，同步保存的设备'} onClick={() => setAcctOpen(true)}>
+                <Icon name={acct ? 'link' : 'lock'} size="sm" /> {acct ? acct.user : '登录'}
+              </button>
+              <button class="btn icon-only" title={theme === 'dark' ? '切换到浅色' : '切换到深色'} aria-label="切换深浅色" onClick={toggleTheme}>
+                <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+              </button>
+              <button class="btn icon-only" title="设置" aria-label="设置" onClick={() => setSettings(true)}>
+                <Icon name="gear" />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <AppUpdateBanner />
+        <div class="home-grid stagger">
+          <section class="card connect-card" style={stagger(0)}>
+            <div class="eyebrow">远程控制</div>
+            <h2 style={{ marginTop: 4 }}>连接到另一台设备</h2>
+            <div class="field">
+              <label>对方设备代码</label>
+              <CodeInput
+                placeholder="000 000 000"
+                value={code}
+                onInput={(e) => {
+                  const v = (e.target as HTMLInputElement).value.replace(/\D/g, '').slice(0, 9);
+                  setCode(fmtId(v));
+                  if (v.length === 9) pwRef.current?.focus();
+                }}
+              />
+            </div>
+            <div class="field">
+              <label>验证码 / 安全密码</label>
+              <input
+                ref={pwRef}
+                class="input mono"
+                type="password"
+                autoComplete="off"
+                placeholder="对方屏幕上的 6 位验证码"
+                value={pw}
+                onInput={(e) => setPw((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => e.key === 'Enter' && go()}
+              />
+            </div>
+            <Check label="记住这台设备，下次免密直连" checked={remember} onChange={setRemember} />
+            <button class="btn primary lg wide shine" style={{ marginTop: 12 }} disabled={!p.sig || !!p.busy} onClick={() => go()}>
+              <Icon name="link" /> {p.busy || '连接'}
+            </button>
+            <button class="btn wide" style={{ marginTop: 8 }} disabled={!p.sig || !!p.busy} onClick={() => go(false, 'terminal')} title="只打开对方的命令行，不传画面：更省流量，弱网和无显示器的机器也能用">
+              <Icon name="terminal" size="sm" /> 终端连接
+            </button>
+            <button class="btn ghost wide" style={{ marginTop: 6 }} disabled={!p.sig || !!p.busy} onClick={() => go(true)}>
+              没有验证码？请求控制（由对方确认）
+            </button>
+          </section>
+          <div style={stagger(1)} class="stack">
+            {isLocal() ? <LocalPanel /> : <GetAppPanel />}
+          </div>
+        </div>
+
+        <section class="devices">
+          <div class="row between section-head">
+            <div>
+              <div class="eyebrow">设备列表</div>
+              <div class="big">我的设备</div>
+            </div>
+            {devices.length > 0 && <span class="small dim">点一下即可连接</span>}
+          </div>
+          {devices.length === 0 ? (
+            <div class="well empty">
+              <EmptyDevicesArt />
+              <div>
+                <div>还没有连接过设备</div>
+                <div class="small dim" style={{ marginTop: 4 }}>
+                  输入对方的设备代码和验证码，开始第一次远控。
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div class="tiles stagger">
+              {sorted.map((d, i) => (
+                <div
+                  key={d.id}
+                  class={`tile ${isOn(d.id) ? 'is-on' : 'is-off'} ${d.fav ? 'is-fav' : ''}`}
+                  style={stagger(i + 2)}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => quick(d)}
+                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && (e.preventDefault(), quick(d))}
+                >
+                  <div class="row" style={{ gap: 12, alignItems: 'flex-start' }}>
+                    <span class="tile-ic">
+                      <Icon name={d.os === 'ios' || d.os === 'android' ? 'phone' : 'monitor'} size="lg" />
+                    </span>
+                    <div class="grow">
+                      <div class="ellipsis tile-name">{d.note || d.name || '未命名设备'}</div>
+                      <div class="small mono dim">{fmtId(d.id)}</div>
+                      <div class="small row" style={{ gap: 8, marginTop: 6 }}>
+                        <span class={`lamp ${isOn(d.id) ? 'on pulse' : 'off'}`} />
+                        <span class="dim">{isOn(d.id) ? '在线' : '离线'}</span>
+                        {d.os && <span class="faint">{OS_LABEL[d.os] || d.os}</span>}
+                        {d.pairing && <span class="tag sage">免密</span>}
+                        {acctIds.has(d.id) && <span class="tag">账号</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="tile-actions row" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                    <button
+                      class={`btn ghost sm icon-only fav ${favPop === d.id ? 'pop' : ''}`}
+                      key={favPop === d.id ? 'p' + d.fav : 'f'}
+                      title={d.fav ? '取消收藏' : '收藏'}
+                      aria-label={d.fav ? '取消收藏' : '收藏'}
+                      onClick={() => {
+                        setFavPop(d.fav ? '' : d.id);
+                        if (!d.fav) sfx('pop');
+                        setDevices(upsertDevice({ ...d, fav: !d.fav, last: d.last }));
+                      }}
+                    >
+                      <Icon name={d.fav ? 'star' : 'plus'} size="sm" />
+                    </button>
+                    <button class="btn ghost sm icon-only" title="终端连接（只开命令行）" aria-label="终端连接" onClick={() => termTo(d)}>
+                      <Icon name="terminal" size="sm" />
+                    </button>
+                    <button class="btn ghost sm icon-only" title="删除" aria-label="删除" onClick={() => confirm(`删除 ${d.name || d.id}？`) && setDevices(removeDevice(d.id))}>
+                      <Icon name="close" size="sm" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+        <footer class="small faint home-foot">画面与密码只在两台设备之间传输 · 服务器只负责牵线</footer>
+      </div>
+      {acctOpen && <AccountModal onClose={() => setAcctOpen(false)} />}
+      {settings && <SettingsModal prefs={p.prefs} setPrefs={p.setPrefs} onClose={() => setSettings(false)} />}
+    </div>
+  );
+}
+
+function GetAppPanel() {
+  return (
+    <section class="card get-card">
+      <GetAppArt />
+      <div class="eyebrow">被控端</div>
+      <h2 style={{ marginTop: 4 }}>让这台设备也能被远控</h2>
+      <p class="dim" style={{ marginTop: 0 }}>
+        浏览器已经可以控制别的设备。想让本机被控制，安装桌面客户端：
+      </p>
+      <a class="btn wide" href="/download/" style={{ textDecoration: 'none' }}>
+        <Icon name="monitor" /> Windows · macOS · Linux
+      </a>
+      <a class="btn wide" href="/download/#mobile" style={{ textDecoration: 'none', marginTop: 10 }}>
+        <Icon name="phone" /> iOS · Android 主控 App
+      </a>
+      <div class="row wrap" style={{ marginTop: 18, gap: 4 }}>
+        <span class="tag sage">P2P 直连</span>
+        <span class="tag sage">零缓冲渲染</span>
+        <span class="tag sage">自定义触控键位</span>
+        <span class="tag">全部功能免费</span>
+      </div>
+    </section>
+  );
+}
+
+function LocalPanel() {
+  const [st, setSt] = useState<LocalState | null>(null);
+  const [show, setShow] = useState(false);
+  const [req, setReq] = useState<any>(null);
+  const refresh = () => api<LocalState>('state').then(setSt).catch(() => {});
+  const copyCode = (e: MouseEvent | KeyboardEvent) => {
+    if (!st?.temp) return;
+    const el = e.currentTarget as HTMLElement;
+    const r = el.getBoundingClientRect();
+    const me = e as MouseEvent;
+    const x = me.clientX || r.left + r.width / 2, y = me.clientY || r.top;
+    copyText(st.temp).then((ok) => ok && floatText(x, y, '验证码已复制'));
+  };
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 3000);
+    const off = events((e) => {
+      if (e.type === 'request') setReq(e);
+      if (e.type === 'chat') toast(`${e.name}：${e.detail}`);
+      if (e.type === 'session') toast(`${e.name} 正在远程控制本机`, 'ok');
+      if (e.type === 'session-end') toast(`${e.name} 已断开`);
+      refresh();
+    });
+    return () => {
+      clearInterval(t);
+      off();
+    };
+  }, []);
+  const decide = (accept: boolean) => {
+    api('decide', { session: req.session, accept });
+    setReq(null);
+  };
+  if (!st) return <section class="card dim">读取本机信息…</section>;
+  return (
+    <section class="card local-card">
+      <div class="row between">
+        <div class="eyebrow">本机</div>
+        <span class="small row" style={{ gap: 8 }}>
+          <span class={`lamp ${st.online ? 'on' : 'wait'}`} />
+          <span class="dim">{st.online ? '在线 · 可被远控' : '连接服务器中…'}</span>
+        </span>
+      </div>
+      <h2 style={{ marginTop: 4 }}>{st.name || '这台设备'}</h2>
+      <div class="field">
+        <label>设备代码</label>
+        <div
+          class="readout copyable"
+          title="点击复制"
+          role="button"
+          tabIndex={0}
+          onClick={(e) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+            const x = e.clientX || r.left + r.width / 2, y = e.clientY || r.top;
+            copyText(st.id).then((ok) => ok && floatText(x, y, '+1 已复制'));
+          }}
+        >
+          {st.id ? <Decode text={fmtId(st.id)} /> : '— — —'}
+          <Icon name="copy" size="sm" class="readout-copy" />
+        </div>
+      </div>
+      <div class="field">
+        <label>验证码</label>
+        <div class="row" style={{ gap: 4 }}>
+          <div
+            class="readout grow copyable"
+            title="点击复制验证码"
+            role="button"
+            tabIndex={0}
+            onClick={(e) => copyCode(e)}
+            onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && copyCode(e as any)}
+          >
+            {show ? (
+              <Decode text={st.temp} />
+            ) : (
+              <span class="masked" aria-label="已隐藏">
+                {Array.from({ length: (st.temp || '').length || 6 }, (_, i) => (
+                  <i key={i} />
+                ))}
+              </span>
+            )}
+          </div>
+          <button class="btn icon-only" title={show ? '隐藏' : '显示'} onClick={() => setShow(!show)}>
+            <Icon name="eye" />
+          </button>
+          <button class="btn icon-only" title="一键复制验证码" aria-label="复制验证码" onClick={(e) => copyCode(e)}>
+            <Icon name="copy" />
+          </button>
+          <button class="btn icon-only" title="换一个验证码" onClick={() => api('temp/refresh', {}).then(setSt)}>
+            <Icon name="refresh" />
+          </button>
+        </div>
+      </div>
+      {(!st.perms.screen || !st.perms.input) && (
+        <div class="well warn">
+          <div style={{ marginBottom: 6 }}>需要系统授权才能被远控</div>
+          {!st.perms.screen && (
+            <div class="row between">
+              <span class="small">屏幕录制（画面）</span>
+              <button class="btn sm" onClick={() => api('perm', { which: 0 })}>
+                去授权
+              </button>
+            </div>
+          )}
+          {!st.perms.input && (
+            <div class="row between">
+              <span class="small">辅助功能（键鼠控制）</span>
+              <button class="btn sm" onClick={() => api('perm', { which: 1 })}>
+                去授权
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {st.sessions?.length > 0 && (
+        <div class="well">
+          <div class="small dim" style={{ marginBottom: 6 }}>
+            正在控制本机
+          </div>
+          {st.sessions.map((s) => (
+            <div key={s.id} class="row between">
+              <span>
+                {s.name} <span class="small faint">{s.ip}</span>
+              </span>
+              <button class="btn danger sm" onClick={() => api('kick', { session: s.id }).then(refresh)}>
+                断开
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {req && (
+        <Modal title="远控请求" onClose={() => decide(false)}>
+          <p>
+            <b>{req.name || '未知设备'}</b>（{OS_LABEL[req.os] || req.os}，{req.ip}）请求控制本机。
+          </p>
+          <div class="row">
+            <button class="btn primary grow" onClick={() => decide(true)}>
+              允许
+            </button>
+            <button class="btn danger grow" onClick={() => decide(false)}>
+              拒绝
+            </button>
+          </div>
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPrefs: (p: ViewPrefs) => void; onClose: () => void }) {
+  const [p, set] = useState(prefs);
+  const [host, setHost] = useState<LocalState | null>(null);
+  const [perm, setPerm] = useState('');
+  const [server, setServer] = useState(localStorage.getItem('wpr.server') || '');
+  const [tp, setTp] = useState<ThemePref>(themePref());
+  const [snd, setSnd] = useState(soundOn());
+  useEffect(() => {
+    if (isLocal()) api<LocalState>('state').then(setHost);
+  }, []);
+  const upd = (k: Partial<ViewPrefs>) => {
+    const n = { ...p, ...k };
+    set(n);
+    setPrefs(n);
+    savePrefs(n);
+  };
+  const hostSet = (body: any) => api<LocalState>('settings', body).then(setHost);
+  return (
+    <Modal title="设置" onClose={onClose} wide>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 26 }}>
+        <div>
+          <div class="eyebrow" style={{ marginBottom: 10 }}>
+            外观与声音
+          </div>
+          <div class="field">
+            <label>主题</label>
+            <div class="seg">
+              {(
+                [
+                  ['system', '跟随系统'],
+                  ['light', '浅色'],
+                  ['dark', '深色'],
+                ] as [ThemePref, string][]
+              ).map(([k, l]) => (
+                <button class={tp === k ? 'on' : ''} onClick={() => (setTp(k), setTheme(k))}>
+                  {l}
+                </button>
+              ))}
+            </div>
+          </div>
+          <Check label="界面音效（8-bit 提示音）" checked={snd} onChange={(v) => (setSnd(v), setSound(v))} />
+          <div class="eyebrow" style={{ margin: '18px 0 10px' }}>
+            作为主控端
+          </div>
+          <div class="field">
+            <label>我的名字（对方看到的）</label>
+            <input class="input" value={p.name} onInput={(e) => upd({ name: (e.target as HTMLInputElement).value })} />
+          </div>
+          <div class="field">
+            <label>帧率上限</label>
+            <FpsPicker value={p.fps} onChange={(fps) => upd({ fps })} />
+          </div>
+          <Check label="同步剪贴板" checked={p.clipboard} onChange={(v) => upd({ clipboard: v })} />
+          <Check label="播放远程声音" checked={p.audio} onChange={(v) => upd({ audio: v })} />
+          <Check label="Mac 控制 Windows 时 ⌘ 与 Ctrl 互换" checked={p.macToWin} onChange={(v) => upd({ macToWin: v })} />
+          <Check label="显示性能浮层" checked={p.stats} onChange={(v) => upd({ stats: v })} />
+          <div class="field" style={{ marginTop: 12 }}>
+            <label>自定义服务器（留空用默认）</label>
+            <input class="input" placeholder="https://remote.example.com" value={server} onInput={(e) => setServer((e.target as HTMLInputElement).value)} onBlur={() => (server ? localStorage.setItem('wpr.server', server) : localStorage.removeItem('wpr.server'))} />
+          </div>
+          {appUpdates() && (
+            <div class="field" style={{ marginTop: 12 }}>
+              <label>App 更新</label>
+              <AppUpdateRow />
+            </div>
+          )}
+        </div>
+        {host && (
+          <div>
+            <div class="eyebrow" style={{ marginBottom: 10 }}>
+              作为被控端（本机）
+            </div>
+            <div class="field">
+              <label>设备名称</label>
+              <input class="input" defaultValue={host.name} onBlur={(e) => hostSet({ name: (e.target as HTMLInputElement).value })} />
+            </div>
+            <div class="field">
+              <label>安全密码 · 无人值守时使用（{host.hasPerm ? '已设置' : '未设置'}）</label>
+              <div class="row" style={{ gap: 4 }}>
+                <input class="input grow" type="password" placeholder="至少 8 位" value={perm} onInput={(e) => setPerm((e.target as HTMLInputElement).value)} />
+                <button class="btn" disabled={perm.length > 0 && perm.length < 8} onClick={() => hostSet({ permPassword: perm }).then(() => (setPerm(''), toast(perm ? '安全密码已设置' : '安全密码已清除', 'ok')))}>
+                  {perm ? '保存' : '清除'}
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <label>验证码自动更换</label>
+              <select class="input" value={host.settings.tempRefresh} onChange={(e) => hostSet({ tempRefresh: (e.target as HTMLSelectElement).value })}>
+                <option value="never">从不</option>
+                <option value="session">每次远控结束后</option>
+                <option value="1h">每小时</option>
+                <option value="24h">每天</option>
+              </select>
+            </div>
+            <Check label="允许免密请求控制（需本机确认）" checked={host.settings.allowAsk} onChange={(v) => hostSet({ allowAsk: v })} />
+            <Check label="允许文件传输" checked={host.settings.allowFiles} onChange={(v) => hostSet({ allowFiles: v })} />
+            <Check label="允许剪贴板同步" checked={host.settings.allowClipboard} onChange={(v) => hostSet({ allowClipboard: v })} />
+            <Check label="允许传输声音" checked={host.settings.allowAudio} onChange={(v) => hostSet({ allowAudio: v })} />
+            <Check label="允许远程终端" checked={host.settings.allowTerminal} onChange={(v) => hostSet({ allowTerminal: v })} />
+            <Check label="允许远程关机 / 重启 / 锁屏" checked={host.settings.allowPower} onChange={(v) => hostSet({ allowPower: v })} />
+            <Check label="远控结束后自动锁屏" checked={host.settings.lockOnEnd} onChange={(v) => hostSet({ lockOnEnd: v })} />
+            <Check label="开机自动启动 · 意外退出自动重启" hint="登录系统后在后台运行，随时可被远控" checked={!!host.settings.autostart} onChange={(v) => hostSet({ autostart: v })} />
+            <Check label="自动更新 · 无人连接时安装" checked={host.settings.autoUpdate !== false} onChange={(v) => hostSet({ autoUpdate: v })} />
+            {host.pairings.length > 0 && (
+              <div class="field" style={{ marginTop: 12 }}>
+                <label>已记住的主控设备（可免密连接本机）</label>
+                {host.pairings.map((x) => (
+                  <div class="row between" key={x.id}>
+                    <span>{x.name || x.id}</span>
+                    <button class="btn danger sm" onClick={() => hostSet({ removePairing: x.id })}>
+                      移除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div class="field" style={{ marginTop: 12 }}>
+              <label>关于与更新</label>
+              <HostUpdateRow initial={host.update} version={host.version} />
+              <div class="row between" style={{ marginTop: 8, gap: 8 }}>
+                <span class="small faint ellipsis">{host.server}</span>
+                {host.update && !host.update.platform.startsWith('darwin') && (
+                  <button class="btn ghost sm" onClick={() => confirm('退出后本机将无法被远控，直到再次打开 Warmpixel Remote。确定退出？') && api('quit', {}).then(() => toast('已退出'))}>
+                    <Icon name="exit" size="sm" /> 退出
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}

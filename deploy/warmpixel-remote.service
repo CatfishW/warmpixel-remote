@@ -1,0 +1,21 @@
+[Unit]
+Description=Warmpixel Remote rendezvous + relay (%i mode via env)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/warmpixel-remote/env
+ExecStart=/opt/warmpixel-remote/wpr-server $WPR_ARGS
+DynamicUser=yes
+StateDirectory=warmpixel-remote
+WorkingDirectory=/var/lib/warmpixel-remote
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

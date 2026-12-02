@@ -1,0 +1,16 @@
+/* Terminal-only connection view */
+.term-view { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--night, #1f1c18); color: var(--cream, #f3ead8); z-index: 10; }
+.term-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; background: var(--night-2, #2c2823);
+  box-shadow: 0 3px 0 0 #000; font-size: 14px; flex: none; padding-top: max(8px, env(safe-area-inset-top)); }
+.term-bar .btn { background: var(--night-3, #3d3730); color: var(--cream, #f3ead8); box-shadow: 0 -3px 0 0 #000, 0 3px 0 0 #000, -3px 0 0 0 #000, 3px 0 0 0 #000, 0 5px 0 0 #000; }
+.term-bar .btn.danger { background: var(--clay, #c8553d); }
+.term-bar .btn.active { background: var(--sage, #62825c); }
+.term-bar .dim { color: #b5aa96; }
+.term-body { flex: 1; min-height: 0; display: flex; gap: 0; position: relative; }
+.term-host { flex: 1; min-width: 0; padding: 10px 6px 6px 12px; background: #15130f; }
+.term-host .xterm { height: 100%; }
+.term-host .xterm-viewport { scrollbar-width: thin; scrollbar-color: #6f6557 transparent; }
+.term-files { width: min(460px, 46vw); display: flex; border-left: 3px solid #000; background: var(--night-2, #2c2823); }
+.term-files > .pop { margin: 0; box-shadow: none; max-height: none !important; }
+.term-msg { margin: auto; max-width: 420px; text-align: center; color: #b5aa96; line-height: 1.7; padding: 24px; }
+@media (max-width: 720px) { .term-files { position: absolute; inset: 0 0 0 auto; width: 100%; } .term-bar { flex-wrap: wrap; } }

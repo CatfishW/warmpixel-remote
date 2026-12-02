@@ -1,0 +1,22 @@
+[package]
+name = "warmpixel-client"
+version = "0.3.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+curve25519-dalek = { version = "4.1.3", default-features = false, features = ["zeroize"] }
+getrandom = { version = "0.2", features = ["js"] }
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["RtcConfiguration", "RtcPeerConnection", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcSessionDescriptionInit", "RtcSdpType"] }

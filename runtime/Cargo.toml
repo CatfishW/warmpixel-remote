@@ -1,0 +1,15 @@
+[package]
+name = "warmpixel-runtime"
+version = "0.3.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+doctest = false
+
+[features]
+freestanding = []
+
+[dependencies]
+ed25519-dalek = { version = "2.2", default-features = false }

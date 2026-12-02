@@ -1,0 +1,32 @@
+name: Build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  client-and-host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Linux development packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y llvm libavcodec-dev libavutil-dev libswscale-dev libopus-dev libx11-dev libxext-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev
+      - name: Build the shared client and embedded UI
+        run: |
+          rustup update stable
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          npm ci --prefix web
+          scripts/prepare-web.sh
+          scripts/build-runtime.sh linux-amd64
+      - name: Test
+        run: |
+          cargo test --locked --workspace
+          npm test --prefix web
+          go test ./...

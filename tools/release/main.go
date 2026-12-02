@@ -1,0 +1,128 @@
+// release: signing-key generation and the signed update manifest.
+//
+//	go run ./tools/release keygen                     # once; writes deploy/.keys/update-ed25519.key
+//	go run ./tools/release manifest -version 0.2.0 -notes "…" -dir dist/release
+//
+// manifest reads dist/release/files/*, writes dist/release/latest.json and
+// latest.json.sig (detached base64 Ed25519). Clients verify with the public key
+// compiled into internal/update and the Android/iOS shells.
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const keyPath = "deploy/.keys/update-ed25519.key"
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("usage: release keygen | manifest -version X [-notes …] [-dir dist/release] [-android-code N]")
+	}
+	switch os.Args[1] {
+	case "keygen":
+		if _, err := os.Stat(keyPath); err == nil {
+			log.Fatalf("%s already exists — refusing to replace the release key", keyPath)
+		}
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			log.Fatal(err)
+		}
+		os.MkdirAll(filepath.Dir(keyPath), 0o700)
+		if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("public key:", base64.StdEncoding.EncodeToString(pub))
+	case "pubkey":
+		fmt.Println(base64.StdEncoding.EncodeToString(loadKey().Public().(ed25519.PublicKey)))
+	case "manifest":
+		fs := flag.NewFlagSet("manifest", flag.ExitOnError)
+		version := fs.String("version", "", "release version")
+		notes := fs.String("notes", "", "release notes (shown in the update prompt)")
+		dir := fs.String("dir", "dist/release", "release dir containing files/")
+		androidCode := fs.Int("android-code", 0, "Android versionCode of the APK")
+		fs.Parse(os.Args[2:])
+		if *version == "" {
+			log.Fatal("-version required")
+		}
+		manifest(*version, *notes, *dir, *androidCode)
+	default:
+		log.Fatalf("unknown command %q", os.Args[1])
+	}
+}
+
+func loadKey() ed25519.PrivateKey {
+	b, err := os.ReadFile(keyPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		log.Fatal("bad key file")
+	}
+	return ed25519.NewKeyFromSeed(seed)
+}
+
+// Package file names (as collect-release.sh names them) → manifest platform keys.
+var platforms = map[string]string{
+	"Warmpixel-Remote-macos-arm64.zip":                "darwin-arm64",
+	"WarmpixelRemote-amd64.exe":                       "windows-amd64",
+	"WarmpixelRemote-arm64.exe":                       "windows-arm64",
+	"warmpixel-remote-linux-amd64.tar.gz":             "linux-amd64",
+	"warmpixel-remote-linux-amd64-ubuntu22.04.tar.gz": "linux-amd64-ubuntu22.04",
+	"WarmpixelRemote.apk":                             "android",
+}
+
+type file struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+func manifest(version, notes, dir string, androidCode int) {
+	key := loadKey()
+	files := map[string]file{}
+	for name, plat := range platforms {
+		p := filepath.Join(dir, "files", name)
+		f, err := os.Open(p)
+		if err != nil {
+			log.Fatalf("missing release package %s: %v", name, err)
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		files[plat] = file{URL: "files/" + version + "/" + name, SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+	}
+	m := map[string]any{
+		"version": version,
+		"date":    time.Now().UTC().Format(time.RFC3339),
+		"notes":   notes,
+		"files":   files,
+		"android": map[string]int{"versionCode": androidCode},
+	}
+	body, _ := json.MarshalIndent(m, "", "  ")
+	body = append(body, '\n')
+	sig := ed25519.Sign(key, body)
+	if err := os.WriteFile(filepath.Join(dir, "latest.json"), body, 0o644); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "latest.json.sig"), []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("latest.json: version %s, %d packages, signed\n", version, len(files))
+}

@@ -1,0 +1,900 @@
+/* Warmpixel Remote — "warm pixel" design system.
+   Cream paper, warm ink, sage accent. Everything is a rectangle drawn with
+   pixel-stepped borders (notched corners) and hard, unblurred drop shadows.
+   tokens.css → colours / motion / layers · motion.css → keyframes + reduced motion
+   fx.css → hero, connect overlay, effects · session.css → dock, popovers, HUD */
+@import './tokens.css';
+@import './motion.css';
+@import './fx.css';
+@import './session.css';
+@import './tray.css';
+@import './term.css';
+
+@font-face {
+  font-family: 'Fusion Pixel';
+  src: url('/fonts/fusion-pixel-12.woff2') format('woff2');
+  font-display: swap;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+  color: var(--ink);
+  font: 18px/1.4 var(--font);
+  background-color: var(--paper);
+  background-image: var(--dots);
+  background-size: 18px 18px;
+  -webkit-font-smoothing: none;
+  -webkit-tap-highlight-color: transparent;
+  cursor: var(--cur);
+}
+body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+#app {
+  height: 100%;
+}
+img,
+canvas {
+  image-rendering: pixelated;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+::selection {
+  background: var(--sage);
+  color: var(--on-accent);
+}
+a {
+  color: inherit;
+}
+a,
+button,
+select,
+summary,
+label.check,
+[role='button'] {
+  cursor: var(--cur-hand);
+}
+input,
+textarea {
+  cursor: var(--cur-text);
+}
+input[type='range'],
+input[type='checkbox'] {
+  cursor: var(--cur-hand);
+}
+:disabled {
+  cursor: var(--cur);
+}
+
+/* ---- pixel scrollbars (square thumb, no rounded overlay bars) */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--ink-3);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ink-2);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ink-3) transparent;
+  }
+}
+
+.screen {
+  position: relative;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.dim {
+  color: var(--ink-2);
+}
+.faint {
+  color: var(--ink-3);
+}
+.small {
+  font-size: 12px;
+}
+.big {
+  font-size: 24px;
+}
+.huge {
+  font-size: 36px;
+}
+.mono {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+}
+.row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+.wrap {
+  flex-wrap: wrap;
+}
+.between {
+  justify-content: space-between;
+}
+.hidden {
+  display: none !important;
+}
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- the pixel frame: a 1-unit border with the four corner pixels knocked out */
+.px {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  box-shadow: var(--frame);
+  margin: var(--u);
+}
+
+/* ---- focus: sage dashed pixel ring (keyboard only) */
+:focus-visible {
+  outline: var(--u) dashed var(--sage);
+  outline-offset: calc(2 * var(--u));
+}
+.btn:focus-visible,
+.tile:focus-visible,
+.readout:focus-visible,
+.seg > button:focus-visible {
+  outline: none;
+}
+.btn:focus-visible::before,
+.tile:focus-visible::before,
+.readout:focus-visible::before,
+.seg > button:focus-visible::before,
+.check-native:focus-visible + .check-box::before {
+  content: '';
+  position: absolute;
+  inset: calc(-3 * var(--u));
+  background: var(--ring);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ---- cards */
+.card {
+  background: var(--card);
+  padding: 18px 20px;
+  position: relative;
+  margin: var(--u);
+  box-shadow: var(--frame), inset 0 var(--u) 0 0 var(--hi), calc(2 * var(--u)) calc(3 * var(--u)) 0 0 var(--shadow);
+}
+.card h2 {
+  margin: 0 0 14px;
+  font-size: 24px;
+  font-weight: normal;
+}
+.card h3,
+.pop h3 {
+  margin: 0 0 10px;
+  font-size: 18px;
+  font-weight: normal;
+}
+.eyebrow {
+  font-size: 12px;
+  color: var(--ink-2);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.well {
+  background: var(--well);
+  padding: 12px 14px;
+  margin: var(--u);
+  box-shadow: inset 0 0 0 var(--u) var(--well-edge);
+}
+.well.warn {
+  background: var(--butter-3);
+  box-shadow: inset 0 0 0 var(--u) var(--butter);
+}
+
+/* ---- buttons: bevel + 1-unit extrusion; press drops one pixel */
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 6px 16px;
+  margin: var(--u);
+  user-select: none;
+  touch-action: manipulation;
+  white-space: nowrap;
+  text-decoration: none;
+  background-color: var(--btn, var(--card));
+  color: var(--btn-ink, var(--ink));
+  border: 0;
+  border-radius: 0;
+  box-shadow: var(--frame), inset 0 calc(-1 * var(--u)) 0 0 var(--lo), inset 0 var(--u) 0 0 var(--hi), 0 calc(2 * var(--u)) 0 0 var(--line);
+  background-repeat: no-repeat;
+  background-position: -80px 0;
+  background-size: auto 100%;
+  transition:
+    transform var(--t-1) var(--step-2),
+    background-color var(--t-1) step-end;
+}
+.btn:hover {
+  --btn: var(--card-2);
+}
+.btn:active,
+.btn.pressed {
+  transform: translateY(var(--u));
+  box-shadow: var(--frame), inset 0 var(--u) 0 0 var(--lo), 0 var(--u) 0 0 var(--line);
+}
+.btn.primary {
+  --btn: var(--sage);
+  --btn-ink: var(--on-accent);
+  background-image: var(--shine);
+}
+.btn.primary:hover {
+  --btn: var(--sage-2);
+}
+.btn.primary:hover:not(:disabled),
+.btn.primary:focus-visible {
+  animation: btn-shine 560ms var(--step-8) both;
+}
+.btn.danger {
+  --btn: var(--clay);
+  --btn-ink: var(--on-accent);
+}
+.btn.danger:hover {
+  --btn: #d9705a;
+}
+.btn.accent {
+  --btn: var(--butter);
+  --btn-ink: #2a2520;
+}
+.btn.active {
+  --btn: var(--sage-3);
+  --btn-ink: var(--sage-ink);
+}
+.btn.ghost {
+  --btn: transparent;
+  box-shadow: none;
+  margin: 0;
+}
+.btn.ghost:hover {
+  --btn: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.btn.ghost:active {
+  transform: translateY(2px);
+  box-shadow: none;
+}
+.btn.wide {
+  width: calc(100% - 2 * var(--u));
+}
+.btn.lg {
+  min-height: 54px;
+  font-size: 24px;
+  padding: 8px 26px;
+}
+.btn.sm {
+  min-height: 30px;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+.btn.icon-only {
+  width: 42px;
+  padding: 0;
+}
+.btn.sm.icon-only {
+  width: 30px;
+}
+.btn .icon {
+  transition: transform var(--t-1) var(--step-2);
+}
+/* disabled: a 50% checker dither instead of a flat fade (after the variants so it wins) */
+.btn:disabled,
+.btn.primary:disabled {
+  opacity: 0.6;
+  transform: none;
+  background-image: var(--checker);
+  background-size: 6px 6px;
+  background-repeat: repeat;
+  background-position: 0 0;
+  animation: none;
+}
+.btn.ghost:disabled {
+  background-image: none;
+  opacity: 0.45;
+}
+
+/* ---- fields */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.field > label {
+  font-size: 12px;
+  color: var(--ink-2);
+  letter-spacing: 0.08em;
+}
+.input {
+  width: calc(100% - 2 * var(--u));
+  min-height: 46px;
+  padding: 8px 12px;
+  margin: var(--u);
+  background: var(--input-bg);
+  color: var(--ink);
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  caret-color: var(--sage);
+  box-shadow: var(--frame), inset 0 var(--u) 0 0 var(--paper-dot);
+  transition: box-shadow var(--t-1) step-end;
+}
+.input:hover {
+  box-shadow: var(--frame), inset 0 var(--u) 0 0 var(--paper-dot), inset 0 0 0 var(--u) color-mix(in srgb, var(--sage) 25%, transparent);
+}
+.input:focus,
+.input:focus-visible {
+  outline: none;
+  box-shadow: var(--frame-accent), inset 0 var(--u) 0 0 var(--paper-dot), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--sage-3);
+}
+.input::placeholder {
+  color: var(--ink-3);
+}
+.input.code {
+  font-size: 36px;
+  letter-spacing: 0.14em;
+  text-align: center;
+  min-height: 66px;
+}
+select.input {
+  appearance: none;
+  padding-right: 38px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='9' viewBox='0 0 5 3' shape-rendering='crispEdges'%3E%3Cpath fill='%237e9e76' d='M0 0h5v1H0zM1 1h3v1H1zM2 2h1v1H2z'/%3E%3C/svg%3E");
+  background-position: calc(100% - 14px) 50%;
+  background-repeat: no-repeat;
+}
+
+/* ---- range: pixel track with sage fill (--v = 0..1) and a butter block thumb */
+input[type='range'] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: calc(100% - 2 * var(--u));
+  height: 27px;
+  margin: var(--u);
+  background: transparent;
+}
+input[type='range']::-webkit-slider-runnable-track {
+  height: 9px;
+  background: linear-gradient(90deg, var(--sage) calc(var(--v, 0.5) * 100%), var(--well) 0);
+  box-shadow: var(--frame);
+}
+input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 15px;
+  height: 21px;
+  margin-top: -6px;
+  border: 0;
+  border-radius: 0;
+  background: var(--butter);
+  box-shadow: var(--frame), inset 0 -3px 0 0 rgba(0, 0, 0, 0.18);
+}
+input[type='range']:active::-webkit-slider-thumb {
+  background: #f5d47c;
+}
+input[type='range']::-moz-range-track {
+  height: 9px;
+  background: var(--well);
+  box-shadow: var(--frame);
+}
+input[type='range']::-moz-range-progress {
+  height: 9px;
+  background: var(--sage);
+}
+input[type='range']::-moz-range-thumb {
+  width: 15px;
+  height: 21px;
+  border: 0;
+  border-radius: 0;
+  background: var(--butter);
+  box-shadow: var(--frame);
+}
+
+/* ---- checkbox: native input stays (keyboard / a11y), the box draws a pixel tick */
+.check {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  user-select: none;
+  margin: 8px 0;
+}
+.check-native {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+.check-box {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: var(--u);
+  flex: none;
+  background: var(--input-bg);
+  box-shadow: var(--frame), inset 0 var(--u) 0 0 var(--paper-dot);
+  transition: background-color var(--t-1) step-end;
+}
+.check-box .tick {
+  width: 14px;
+  height: 12px;
+  fill: var(--on-accent);
+  shape-rendering: crispEdges;
+  clip-path: inset(0 100% 0 0);
+}
+.check:hover .check-box {
+  background: var(--card-2);
+}
+.check:active .check-box {
+  transform: translateY(1px);
+}
+.check-native:checked + .check-box {
+  background: var(--sage);
+  box-shadow: var(--frame), inset 0 calc(-1 * var(--u)) 0 0 var(--lo);
+}
+.check:hover .check-native:checked + .check-box {
+  background: var(--sage-2);
+}
+.check-native:checked + .check-box .tick {
+  clip-path: inset(0);
+  animation: tick-draw 200ms steps(4, end) backwards;
+}
+
+/* ---- segmented control */
+.seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  max-width: calc(100% - 2 * var(--u));
+  gap: var(--u);
+  margin: var(--u);
+  background: var(--line);
+  box-shadow: var(--frame);
+}
+.seg > button {
+  position: relative;
+  border: 0;
+  background: var(--card);
+  padding: 6px 12px;
+  min-height: 36px;
+  transition: background-color var(--t-1) step-end;
+}
+.seg > button:hover {
+  background: var(--card-2);
+}
+.seg > button:active {
+  transform: translateY(1px);
+}
+.seg > button.on {
+  background: var(--sage);
+  color: var(--on-accent);
+  box-shadow: inset 0 calc(-1 * var(--u)) 0 0 var(--lo);
+}
+
+/* ---- logo */
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 24px;
+  line-height: 1;
+}
+.wordmark b {
+  font-weight: normal;
+  color: var(--sage);
+}
+.tag {
+  display: inline-block;
+  font-size: 12px;
+  padding: 3px 8px;
+  background: var(--butter-3);
+  color: var(--ink);
+  margin: var(--u);
+  box-shadow: var(--frame);
+}
+.tag.sage {
+  background: var(--sage-3);
+  color: var(--sage-ink);
+}
+
+/* ---- device tiles: lift on hover, press back down */
+.tile {
+  background: var(--card);
+  padding: 14px;
+  margin: var(--u);
+  position: relative;
+  box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--shadow);
+  transition:
+    transform var(--t-2) var(--step-2),
+    box-shadow var(--t-2) step-end;
+}
+.tile:hover {
+  transform: translate(calc(-1 * var(--u)), calc(-1 * var(--u)));
+  box-shadow: var(--frame), calc(3 * var(--u)) calc(3 * var(--u)) 0 0 var(--sage-3);
+}
+.tile:active {
+  transform: none;
+  box-shadow: var(--frame), var(--u) var(--u) 0 0 var(--shadow);
+}
+.tile-ic {
+  display: block;
+  flex: none;
+}
+.tile.is-off .tile-ic {
+  opacity: 0.5;
+}
+.tile.is-off .tile-name {
+  color: var(--ink-2);
+}
+.tile.is-fav::after {
+  /* a butter corner flag, stepped */
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 12px;
+  height: 12px;
+  box-shadow: none;
+  background:
+    linear-gradient(var(--butter) 0 0) 0 0 / 12px 3px no-repeat,
+    linear-gradient(var(--butter) 0 0) 0 3px / 9px 3px no-repeat,
+    linear-gradient(var(--butter) 0 0) 0 6px / 6px 3px no-repeat,
+    linear-gradient(var(--butter) 0 0) 0 9px / 3px 3px no-repeat;
+}
+.tile-actions {
+  position: absolute;
+  right: 4px;
+  top: 4px;
+  gap: 0;
+  opacity: 0.55;
+  transition: opacity var(--t-1) step-end;
+}
+.tile:hover .tile-actions,
+.tile:focus-within .tile-actions {
+  opacity: 1;
+}
+.btn.fav.pop .icon {
+  animation: star-pop 420ms steps(6, end);
+}
+.btn.fav.pop::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  pointer-events: none;
+  animation: star-spark 420ms steps(4, end) forwards;
+}
+
+/* ---- big readouts (device code, password) */
+.readout {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 66px;
+  background: var(--well);
+  padding: 10px 12px;
+  margin: var(--u);
+  text-align: center;
+  font-size: 36px;
+  letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 0 0 var(--u) var(--well-edge);
+}
+.readout.copyable:hover {
+  background: color-mix(in srgb, var(--sage-3) 55%, var(--well));
+}
+.readout-copy {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+  opacity: 0;
+  color: var(--ink-3);
+}
+.readout.copyable:hover .readout-copy,
+.readout.copyable:focus-visible .readout-copy {
+  opacity: 1;
+}
+.masked {
+  display: inline-flex;
+  gap: 15px;
+}
+.masked i {
+  width: 12px;
+  height: 12px;
+  background: var(--ink-2);
+}
+
+/* ---- status lamp: a single square pixel (pulses a square ring when live) */
+.lamp {
+  position: relative;
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  background: var(--ink-3);
+  flex: none;
+  box-shadow: 0 0 0 3px var(--card);
+}
+.lamp.on {
+  background: var(--lamp-on);
+}
+.lamp.off {
+  background: var(--clay);
+}
+.lamp.wait {
+  background: var(--butter);
+  animation: blink 1s steps(2) infinite;
+}
+.lamp.pulse::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border: 3px solid var(--lamp-on);
+  opacity: 0;
+  animation: lamp-ping 2.8s steps(1) infinite;
+  animation-delay: calc(var(--i, 0) * 0.37s + 0.6s);
+}
+
+.progress {
+  height: 12px;
+  background: var(--well);
+  margin: 3px;
+  box-shadow: var(--frame);
+  position: relative;
+}
+.progress > i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: repeating-linear-gradient(90deg, var(--sage) 0 6px, var(--sage-2) 6px 9px);
+  transition: width var(--t-3) var(--step-3);
+}
+
+/* ---- modal: screen-door dithered scrim, whole layer dissolves (ui/fx/dither.ts) */
+.modal-back {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(16px + var(--safe-t)) calc(16px + var(--safe-r)) calc(16px + var(--safe-b)) calc(16px + var(--safe-l));
+  background-color: var(--scrim);
+  background-image: var(--checker-scrim);
+  background-size: 6px 6px;
+  --dither-dur: var(--t-3);
+}
+.modal {
+  width: min(560px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  animation: modal-pop var(--t-4) var(--step-3) backwards;
+}
+.modal.out {
+  animation: modal-drop var(--t-3) var(--step-3) forwards;
+}
+.modal-head {
+  margin-bottom: 12px;
+}
+
+/* ---- toasts */
+.toasts {
+  position: fixed;
+  left: 50%;
+  top: calc(16px + var(--safe-t));
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+}
+.toast {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--toast-bg);
+  color: var(--toast-fg);
+  padding: 8px 16px 11px 12px;
+  max-width: 100%;
+  margin: 3px;
+  box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--shadow);
+  animation: toast-in 320ms backwards;
+}
+.toast > span {
+  min-width: 0;
+}
+.toast.err {
+  background: var(--clay);
+  color: #fffaf0;
+}
+.toast.ok {
+  background: var(--sage);
+  color: #fffaf0;
+}
+.toast.out {
+  animation: toast-out var(--t-3) var(--step-3) forwards;
+}
+.toast-life {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: currentColor;
+  opacity: 0.4;
+  transform-origin: left;
+  animation: toast-life var(--life, 2600ms) steps(24, end) forwards;
+}
+
+/* ---- sprites (ui/fx/sprites.ts): one path per palette key, crisp at any scale */
+.sprite {
+  display: block;
+  flex: none;
+  width: calc(var(--sw) * var(--px, 3px));
+  height: calc(var(--sh) * var(--px, 3px));
+  shape-rendering: crispEdges;
+  overflow: visible;
+}
+.sprite .c-k {
+  fill: var(--sp-k);
+}
+.sprite .c-w {
+  fill: var(--sp-w);
+}
+.sprite .c-g {
+  fill: var(--sp-g);
+}
+.sprite .c-s {
+  fill: var(--sp-s);
+}
+.sprite .c-S {
+  fill: var(--sp-S);
+}
+.sprite .c-l {
+  fill: var(--sp-l);
+}
+.sprite .c-y {
+  fill: var(--butter);
+}
+.sprite .c-r {
+  fill: var(--clay);
+}
+.sprite .c-d {
+  fill: var(--sp-d);
+}
+
+.scroll {
+  overflow: auto;
+}
+.icon {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  shape-rendering: crispEdges;
+}
+/* sizes are whole multiples of the 16-cell grid where it matters (crisp at DPR 1/2/3) */
+.icon.sm {
+  width: 16px;
+  height: 16px;
+}
+.icon.lg {
+  width: 32px;
+  height: 32px;
+}
+.icon.xl {
+  width: 48px;
+  height: 48px;
+}
+
+@media (max-width: 640px) {
+  html,
+  body {
+    font-size: 16px;
+  }
+  .input.code {
+    font-size: 24px;
+  }
+  .readout {
+    font-size: 24px;
+    min-height: 54px;
+  }
+  .btn.lg {
+    font-size: 18px;
+  }
+  .card {
+    padding: 16px;
+  }
+}
+
+/* Device tile actions (fav / terminal / delete): with a mouse they appear on hover
+   over a card-coloured backing, so the name gets the full width at rest; on touch
+   screens they stay visible and the name keeps clear of them. */
+@media (hover: hover) {
+  .tile-actions { opacity: 0; background: var(--card); box-shadow: -8px 0 6px -2px var(--card); }
+  .tile:hover .tile-actions,
+  .tile:focus-within .tile-actions { opacity: 1; }
+}
+@media (hover: none) { .tile .tile-name { padding-right: 104px; } }
+
+/* ---- updates: version row, stepped progress bar, Android "new version" banner */
+.upd { display: grid; gap: 6px; }
+.upd-bar {
+  height: 9px;
+  background: var(--well, rgba(0, 0, 0, 0.12));
+  box-shadow: inset 0 0 0 3px var(--line);
+}
+.upd-bar i {
+  display: block;
+  height: 100%;
+  background: repeating-linear-gradient(90deg, var(--sage-2) 0 6px, var(--sage-3) 6px 9px);
+  transition: width var(--t-2) var(--step-4);
+}
+.upd-notes { white-space: pre-line; }
+.upd-done { display: flex; gap: 6px; align-items: flex-start; color: var(--sage-ink, var(--ink)); }
+.upd-done .icon { flex: none; margin-top: 2px; color: var(--sage, currentColor); }
+.upd-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 var(--u) 18px;
+  padding: 10px 12px;
+  background: var(--card);
+  box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--sage-3);
+}

@@ -1,0 +1,32 @@
+name: WarmpixelRemote
+options:
+  bundleIdPrefix: com.warmpixel
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    SWIFT_OBJC_BRIDGING_HEADER: WarmpixelRemote/Runtime.h
+    OTHER_LDFLAGS: ["$(inherited)", "-lwarmpixel_runtime"]
+    LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(PROJECT_DIR)/lib/$(PLATFORM_NAME)"]
+    CODE_SIGN_STYLE: Automatic
+targets:
+  WarmpixelRemote:
+    type: application
+    platform: iOS
+    sources:
+      - path: WarmpixelRemote
+      - path: web
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.warmpixel.remote.ios
+        PRODUCT_NAME: Warmpixel Remote
+        INFOPLIST_FILE: WarmpixelRemote/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO

@@ -1,0 +1,248 @@
+/* Motion system — keyframes. Rules of thumb:
+   - Pixel feel: animate in 2–6 hard steps (steps()), never long eases.
+   - Small things move by whole UI pixels (--u = 3px).
+   - Entrances use fill-mode `backwards` so hover/active transforms still win after.
+   - Full-screen dissolves come from ui/fx/dither.ts (.dither-in / .dither-out / .wipe-out).
+   - Everything collapses to ~instant under prefers-reduced-motion (bottom of file). */
+
+@keyframes blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+@keyframes caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+/* cards & items: 3-step pop (rise, overshoot, settle) */
+@keyframes pop-in {
+  0% {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  34% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+  67% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.stagger > * {
+  animation: pop-in var(--t-4) var(--step-3) backwards;
+  animation-delay: calc(var(--i, 0) * 70ms + var(--stagger-base, 120ms));
+}
+
+@keyframes modal-pop {
+  0% {
+    transform: translateY(12px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+  100% {
+    transform: none;
+  }
+}
+@keyframes modal-drop {
+  to {
+    transform: translateY(9px);
+  }
+}
+
+/* error shake: whole-pixel jolts that decay */
+@keyframes px-shake {
+  0% {
+    transform: translateX(0);
+  }
+  10% {
+    transform: translateX(-9px);
+  }
+  20% {
+    transform: translateX(9px);
+  }
+  30% {
+    transform: translateX(-6px);
+  }
+  40% {
+    transform: translateX(6px);
+  }
+  50% {
+    transform: translateX(-3px);
+  }
+  60% {
+    transform: translateX(3px);
+  }
+  70%,
+  100% {
+    transform: translateX(0);
+  }
+}
+
+/* primary-button hover: a stepped diagonal glint sweeps across */
+@keyframes btn-shine {
+  from {
+    background-position: -64px 0;
+  }
+  to {
+    background-position: calc(100% + 64px) 0;
+  }
+}
+
+@keyframes tick-draw {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+/* toasts drop from the top, overshoot, settle; leave by folding up */
+@keyframes toast-in {
+  0% {
+    transform: translateY(-64px);
+    animation-timing-function: steps(3, end);
+  }
+  55% {
+    transform: translateY(6px);
+    animation-timing-function: steps(1, end);
+  }
+  78% {
+    transform: translateY(-3px);
+    animation-timing-function: steps(1, end);
+  }
+  100% {
+    transform: none;
+  }
+}
+@keyframes toast-out {
+  to {
+    transform: translateY(-12px);
+    clip-path: inset(0 0 100% 0);
+    opacity: 0;
+  }
+}
+@keyframes toast-life {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* code input */
+@keyframes digit-pop {
+  0% {
+    transform: translateY(-9px);
+    opacity: 0;
+  }
+  50% {
+    transform: translateY(3px);
+    opacity: 1;
+  }
+  100% {
+    transform: none;
+  }
+}
+@keyframes group-bump {
+  0% {
+    transform: none;
+  }
+  40% {
+    transform: translateY(-3px);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+/* favourite star */
+@keyframes star-pop {
+  0% {
+    transform: scale(1);
+  }
+  25% {
+    transform: scale(1.5);
+  }
+  55% {
+    transform: scale(0.85);
+  }
+  80% {
+    transform: scale(1.15);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes star-spark {
+  0% {
+    box-shadow: 0 -9px 0 0 var(--butter), 9px 0 0 0 var(--butter), 0 9px 0 0 var(--butter), -9px 0 0 0 var(--butter);
+  }
+  50% {
+    box-shadow: 0 -15px 0 0 var(--butter), 15px 0 0 0 var(--butter), 0 15px 0 0 var(--butter), -15px 0 0 0 var(--butter);
+  }
+  100% {
+    box-shadow: 0 -18px 0 0 transparent, 18px 0 0 0 transparent, 0 18px 0 0 transparent, -18px 0 0 0 transparent;
+  }
+}
+
+/* online lamp: a square ring steps outward and fades */
+@keyframes lamp-ping {
+  0% {
+    inset: -6px;
+    opacity: 0.7;
+  }
+  5% {
+    inset: -9px;
+    opacity: 0.4;
+  }
+  10% {
+    inset: -12px;
+    opacity: 0.18;
+  }
+  15%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes float-up {
+  0% {
+    transform: translate(-50%, -40%);
+    opacity: 0;
+  }
+  12% {
+    transform: translate(-50%, -120%);
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -300%);
+    opacity: 0;
+  }
+}
+
+@keyframes bob {
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+/* respect the OS setting: no travel, no loops — state changes still show */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}

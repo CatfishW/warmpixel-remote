@@ -1,0 +1,450 @@
+/* Session chrome over the remote picture. Night surfaces re-map the palette
+   tokens (tokens.css), so .btn/.input/.check/.seg inside them need no overrides.
+   Performance rule: everything here is CSS that only runs on interaction
+   (hover, open, close). Nothing loops per frame; no filters/blur over video. */
+
+.session .ui-layer {
+  cursor: var(--cur);
+}
+.session .ui-layer :is(button, [role='button'], a, label.check) {
+  cursor: var(--cur-hand);
+}
+.session .ui-layer :is(input, textarea) {
+  cursor: var(--cur-text);
+}
+
+/* ---- popovers */
+.pop {
+  background: var(--night-2);
+  color: var(--cream);
+  padding: 14px 16px;
+  margin: var(--u);
+  box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 rgba(0, 0, 0, 0.45);
+}
+.pop .dim {
+  color: var(--cream-2);
+}
+.pop .btn.active {
+  --btn: var(--sage);
+  --btn-ink: var(--on-accent);
+}
+.pop .btn.active:hover {
+  --btn: var(--sage-2);
+}
+.pop h3 {
+  color: var(--cream);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pop h3::before {
+  content: '';
+  width: 6px;
+  height: 12px;
+  background: var(--sage-2);
+  flex: none;
+}
+.pop-wrap {
+  animation: unfold var(--t-3) steps(5, end) backwards;
+}
+.pop-wrap.fold {
+  animation: fold 120ms steps(3, end) forwards;
+  pointer-events: none;
+}
+@keyframes unfold {
+  from {
+    clip-path: inset(-18px -18px 100% -18px);
+  }
+  to {
+    clip-path: inset(-18px -18px -18px -18px);
+  }
+}
+@keyframes fold {
+  from {
+    clip-path: inset(-18px -18px -18px -18px);
+  }
+  to {
+    clip-path: inset(-18px -18px 100% -18px);
+  }
+}
+
+.file-list {
+  background: #15130f;
+  margin: var(--u);
+  box-shadow: 0 0 0 var(--u) #000;
+}
+.file-row {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--night-2);
+}
+.file-row:hover {
+  background: #24201c;
+}
+.file-row.is-dir {
+  cursor: var(--cur-hand);
+}
+.file-row.is-dir:hover {
+  box-shadow: inset 3px 0 0 0 var(--sage-2);
+}
+
+.chat-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+.chat-line .who {
+  flex: none;
+  color: var(--butter);
+  padding-top: 3px;
+}
+.chat-line.me .who {
+  color: #a9c3a0;
+}
+.chat-line .said {
+  background: var(--night-3);
+  padding: 3px 9px;
+  margin: 0 3px;
+  box-shadow: var(--frame);
+  word-break: break-word;
+  animation: pop-in var(--t-3) var(--step-3) backwards;
+}
+.chat-line.me .said {
+  background: #3a4a35;
+}
+
+.session-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  color: #a9c3a0;
+}
+.session-chip .lamp {
+  box-shadow: none;
+}
+.attn {
+  animation: attn 1.8s steps(1, end) infinite;
+}
+@keyframes attn {
+  0%,
+  78% {
+    transform: none;
+  }
+  82% {
+    transform: translateY(-6px);
+  }
+  88% {
+    transform: none;
+  }
+  92% {
+    transform: translateY(-3px);
+  }
+  96% {
+    transform: none;
+  }
+}
+
+/* ---- dock: slides down in steps; a small pull-tab stays visible when tucked */
+.dock-wrap {
+  --dock-top: max(10px, var(--safe-t));
+  position: fixed;
+  left: 50%;
+  top: var(--dock-top);
+  z-index: var(--z-dock);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: calc(100vw - 8px);
+  transform: translateX(-50%);
+  transition: transform var(--t-3) var(--step-4);
+}
+.dock-wrap.tucked {
+  transform: translateX(-50%) translateY(calc(-100% - var(--dock-top) + 12px));
+}
+.dock {
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  max-width: 100%;
+  background: var(--night-2);
+  box-shadow: var(--frame), 4px 6px 0 0 rgba(0, 0, 0, 0.4);
+}
+.dock button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 1 46px;
+  width: 46px;
+  min-width: 30px;
+  height: 42px;
+  border: 0;
+  background: transparent;
+  color: var(--cream);
+  box-shadow: inset 0 0 0 0 transparent;
+  transition:
+    background-color var(--t-1) step-end,
+    box-shadow var(--t-2) var(--step-2);
+}
+.dock button .icon {
+  transition: transform var(--t-1) var(--step-2);
+}
+.dock button:hover {
+  background: var(--night-3);
+}
+.dock button:hover .icon {
+  transform: translateY(-2px);
+}
+.dock button:active .icon {
+  transform: translateY(1px);
+}
+.dock button.on {
+  background: var(--night-3);
+  color: #cfe0c6;
+  box-shadow: inset 0 -3px 0 0 var(--sage-2);
+}
+.dock button.leave:hover {
+  background: var(--clay);
+}
+.dock button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 3px var(--sage-2);
+}
+.dock .sep {
+  width: 3px;
+  margin: 4px 4px;
+  flex: none;
+  background: #000;
+}
+.dock-tab {
+  display: flex;
+  justify-content: center;
+  height: 12px;
+  opacity: 0;
+  transition: opacity var(--t-2) step-end;
+}
+.dock-wrap.tucked .dock-tab {
+  opacity: 1;
+}
+.dock-tab i {
+  position: relative;
+  display: block;
+  width: 45px;
+  height: 9px;
+  background: var(--night-2);
+  box-shadow: 0 3px 0 0 #000, -3px 0 0 0 #000, 3px 0 0 0 #000;
+  opacity: 0.85;
+}
+.dock-tab i::after {
+  content: '';
+  position: absolute;
+  left: 15px;
+  top: 3px;
+  width: 3px;
+  height: 3px;
+  background: var(--sage-2);
+  box-shadow: 6px 0 0 0 var(--sage-2), 12px 0 0 0 var(--sage-2);
+}
+
+/* Phones: the toolbar folds away on request (自定义触控时画面更大); the pull-tab is
+   then a real button with a thumb-sized hit area that unfolds it again. */
+.dock-wrap.touch .dock-tab {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  height: 30px;
+  width: 96px;
+  align-items: flex-start;
+  pointer-events: none;
+}
+.dock-wrap.touch.tucked .dock-tab {
+  pointer-events: auto;
+}
+.dock-wrap.touch.tucked .dock-tab i {
+  width: 57px;
+  height: 12px;
+  opacity: 0.7;
+}
+.dock-wrap.touch.tucked .dock-tab i::after {
+  left: 21px;
+  top: 5px;
+}
+.dock-wrap.touch.tucked .dock-tab:active i {
+  opacity: 1;
+  transform: translateY(3px);
+}
+.dock-wrap.touch.tucked {
+  /* leave the tab (not just its 12 px stub) on screen */
+  transform: translateX(-50%) translateY(calc(-100% - var(--dock-top) + 30px));
+}
+.dock button.fold .icon {
+  color: var(--cream-2, #d9ccb0);
+}
+
+/* tooltip: a cream pixel speech bubble with a stepped tail (pointer devices only) */
+@media (hover: hover) {
+  .dock button[data-tip]::after {
+    content: attr(data-tip);
+    position: absolute;
+    top: calc(100% + 12px);
+    left: 50%;
+    z-index: 2;
+    display: none;
+    padding: 3px 9px 4px;
+    font-size: 12px;
+    line-height: 18px;
+    white-space: nowrap;
+    background: var(--cream);
+    color: var(--night);
+    pointer-events: none;
+    transform: translateX(-50%);
+    box-shadow: 0 -3px 0 0 #000, 0 3px 0 0 #000, -3px 0 0 0 #000, 3px 0 0 0 #000, 3px 6px 0 0 rgba(0, 0, 0, 0.35);
+  }
+  .dock button[data-tip]::before {
+    content: '';
+    position: absolute;
+    top: calc(100% + 3px);
+    left: calc(50% - 1.5px);
+    z-index: 3;
+    display: none;
+    width: 3px;
+    height: 3px;
+    background: var(--cream);
+    pointer-events: none;
+    box-shadow:
+      0 -3px 0 0 #000,
+      -3px 0 0 0 #000,
+      3px 0 0 0 #000,
+      -3px 3px 0 0 var(--cream),
+      0 3px 0 0 var(--cream),
+      3px 3px 0 0 var(--cream),
+      -6px 3px 0 0 #000,
+      6px 3px 0 0 #000,
+      -3px 6px 0 0 var(--cream),
+      0 6px 0 0 var(--cream),
+      3px 6px 0 0 var(--cream);
+  }
+  .dock button[data-tip]:hover::after,
+  .dock button[data-tip]:hover::before {
+    display: block;
+    animation: tip-in 140ms steps(2, end) 200ms backwards;
+  }
+  /* the open item's panel already says what it is */
+  .dock button.on[data-tip]:hover::after,
+  .dock button.on[data-tip]:hover::before {
+    display: none;
+  }
+}
+@keyframes tip-in {
+  from {
+    opacity: 0;
+    translate: 0 -3px;
+  }
+}
+
+/* ---- performance HUD (pointer-events: none; repaints once per stats tick) */
+.hud {
+  position: fixed;
+  left: calc(10px + var(--safe-l));
+  top: calc(10px + var(--safe-t));
+  z-index: var(--z-chip);
+  pointer-events: none;
+  width: 340px;
+  max-width: calc(100vw - 20px);
+  padding: 10px 12px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  background: rgba(31, 28, 24, 0.94);
+}
+.hud-head {
+  margin-bottom: 8px;
+  gap: 10px;
+}
+.hud-host {
+  color: var(--butter);
+  min-width: 0;
+}
+.hud-head .lamp {
+  box-shadow: none;
+}
+.hud-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.hud-cell {
+  --tone: #95b38c;
+  min-width: 0;
+  padding: 4px 6px 5px;
+  background: #15130f;
+  box-shadow: inset 0 -3px 0 0 #000;
+}
+.hud-cell.warn {
+  --tone: var(--butter);
+}
+.hud-cell.bad {
+  --tone: #e07a60;
+}
+.hud-k {
+  color: var(--cream-2);
+}
+.hud-v {
+  color: var(--tone);
+  font-size: 18px;
+  line-height: 24px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.hud-v small {
+  margin-left: 3px;
+  font-size: 12px;
+  color: var(--cream-2);
+}
+.spark {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 18px;
+  margin-top: 3px;
+}
+.spark i {
+  flex: 1;
+  min-width: 1px;
+  background: var(--tone);
+  opacity: 0.85;
+}
+.spark i:last-child {
+  opacity: 1;
+  background: var(--cream);
+}
+.hud-rows {
+  padding-top: 6px;
+  border-top: 3px solid #000;
+}
+
+/* ---- narrow / touch */
+@media (max-width: 560px) {
+  .dock {
+    gap: 0;
+    padding: 3px;
+  }
+  .dock button {
+    height: 40px;
+  }
+  .dock .sep {
+    margin: 4px 2px;
+  }
+  .hud {
+    width: auto;
+    right: calc(10px + var(--safe-r));
+  }
+  .hud-rows {
+    display: none;
+  }
+}
+
+/* Remote picture is always SDR: never let an HDR-tagged stream or EDR headroom
+   push it brighter than the rest of the screen on XDR/HDR displays. */
+video { dynamic-range-limit: standard; }

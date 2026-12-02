@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>下载 Warmpixel Remote</title>
+<link rel="icon" href="../icon-192.png" />
+<style>
+@font-face { font-family: 'Fusion Pixel'; src: url('../fonts/fusion-pixel-12.woff2') format('woff2'); font-display: swap; }
+:root { --u: 3px; --paper: #f3ead8; --dot: #e3d6bd; --card: #fffaf0; --ink: #2a2520; --ink2: #6f6557; --sage: #62825c; --sage3: #dbe7d4; --butter: #fbefc9; --shadow: rgba(42,37,32,.22); }
+@media (prefers-color-scheme: dark) { :root { --paper: #1f1c18; --dot: #2c2823; --card: #2c2823; --ink: #f3ead8; --ink2: #b5aa96; --sage3: #34482f; --butter: #4a3f22; --shadow: rgba(0,0,0,.45); } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 18px/1.45 'Fusion Pixel', 'PingFang SC', 'Microsoft YaHei', monospace; color: var(--ink); background: var(--paper) radial-gradient(var(--dot) 1.5px, transparent 1.6px) 0 0 / 18px 18px; -webkit-font-smoothing: none; }
+main { max-width: 980px; margin: 0 auto; padding: 32px 18px 60px; }
+a { color: inherit; }
+.px { box-shadow: 0 calc(-1*var(--u)) 0 0 var(--ink), 0 var(--u) 0 0 var(--ink), calc(-1*var(--u)) 0 0 0 var(--ink), var(--u) 0 0 0 var(--ink), calc(2*var(--u)) calc(3*var(--u)) 0 0 var(--shadow); margin: var(--u); }
+header { display: flex; align-items: center; gap: 14px; margin-bottom: 30px; }
+header b { color: var(--sage); font-weight: normal; }
+h1 { font-size: 24px; font-weight: normal; margin: 0; }
+.sub { font-size: 12px; color: var(--ink2); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 22px; }
+.card { background: var(--card); padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+.card h2 { font-size: 24px; font-weight: normal; margin: 0; }
+.eyebrow { font-size: 12px; letter-spacing: .12em; color: var(--ink2); }
+.btn { display: inline-flex; justify-content: center; align-items: center; gap: 8px; min-height: 42px; padding: 6px 16px; text-decoration: none; background: var(--sage); color: #fffaf0; box-shadow: 0 -3px 0 0 var(--ink), 0 3px 0 0 var(--ink), -3px 0 0 0 var(--ink), 3px 0 0 0 var(--ink), 0 6px 0 0 var(--ink); margin: 3px 3px 9px; }
+.btn.alt { background: var(--card); color: var(--ink); }
+.btn:active { transform: translateY(3px); box-shadow: 0 -3px 0 0 var(--ink), 0 3px 0 0 var(--ink), -3px 0 0 0 var(--ink), 3px 0 0 0 var(--ink); }
+.note { font-size: 12px; color: var(--ink2); }
+.tag { display: inline-block; font-size: 12px; padding: 2px 8px; background: var(--sage3); margin: 3px; box-shadow: 0 -3px 0 0 var(--ink), 0 3px 0 0 var(--ink), -3px 0 0 0 var(--ink), 3px 0 0 0 var(--ink); }
+section { margin-top: 34px; }
+code { background: var(--butter); padding: 1px 6px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="../icon-192.png" width="48" height="48" alt="" />
+    <div><h1>Warmpixel <b>Remote</b> · 下载</h1><div class="sub">被控端装在要被控制的电脑上；主控端任何浏览器都能用</div></div>
+  </header>
+
+  <div class="grid">
+    <div class="card px">
+      <div class="eyebrow">被控端 + 主控端</div><h2>macOS</h2>
+      <div class="note">Apple 芯片 · macOS 13+ · 已签名</div>
+      <a class="btn" href="files/Warmpixel-Remote-macos-arm64.zip">下载 .zip</a>
+      <div class="note">首次运行需在"系统设置 → 隐私与安全性"允许 屏幕录制 与 辅助功能。</div>
+    </div>
+    <div class="card px">
+      <div class="eyebrow">被控端 + 主控端</div><h2>Windows</h2>
+      <div class="note">Windows 10 2004+ / 11 · x64 与 ARM64</div>
+      <a class="btn" href="files/WarmpixelRemote-amd64.exe">下载 x64</a>
+      <a class="btn alt" href="files/WarmpixelRemote-arm64.exe">下载 ARM64</a>
+    </div>
+    <div class="card px">
+      <div class="eyebrow">被控端 + 主控端</div><h2>Linux</h2>
+      <div class="note">X11 桌面 · x86_64</div>
+      <a class="btn" href="files/warmpixel-remote-linux-amd64.tar.gz">Ubuntu 24.04+ / Debian 13</a>
+      <a class="btn alt" href="files/warmpixel-remote-linux-amd64-ubuntu22.04.tar.gz">Ubuntu 22.04 / Debian 12</a>
+      <div class="note">Wayland 会话请选择 "Xorg" 登录（PipeWire 支持开发中）。</div>
+    </div>
+    <div class="card px" id="mobile">
+      <div class="eyebrow">主控端</div><h2>Android</h2>
+      <div class="note">Android 7+ · 自定义触控键位</div>
+      <a class="btn" href="files/WarmpixelRemote.apk">下载 APK</a>
+    </div>
+    <div class="card px">
+      <div class="eyebrow">主控端</div><h2>iPhone / iPad</h2>
+      <div class="note">Safari 打开网页版即可使用。iOS 原生构建提供给自行签名的用户。</div>
+      <a class="btn alt" href="../">打开网页版</a>
+      <a class="btn alt" href="https://github.com/CatfishW/warmpixel-remote/releases">iOS 构建</a>
+    </div>
+    <div class="card px">
+      <div class="eyebrow">主控端</div><h2>网页版</h2>
+      <div class="note">Chrome / Edge / Safari / Firefox，免安装</div>
+      <a class="btn" href="../">立即使用</a>
+    </div>
+  </div>
+
+  <section>
+    <span class="tag">P2P 直连</span><span class="tag">端到端加密</span><span class="tag">最高 240 帧</span><span class="tag">美东 + 成都中转</span><span class="tag">全部功能免费</span>
+  </section>
+</main>
+</body>
+</html>
