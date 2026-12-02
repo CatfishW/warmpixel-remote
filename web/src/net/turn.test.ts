@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultRelays, normalizeNode, siteEndpoint, turnEndpoint, validateSettings } from './turn.ts';
+import { browserIceServers, defaultRelays, normalizeNode, siteEndpoint, turnEndpoint, validateSettings } from './turn.ts';
 
 test('TURN authority, transport and port survive the editor round trip', () => {
   for (const [input, output] of [
@@ -21,4 +21,11 @@ test('Warmpixel discovery strips private credential fields and keeps the path pr
   assert.throws(() => siteEndpoint('http://site.example'));
   assert.throws(() => siteEndpoint('https://name:pass@site.example'));
   assert.throws(() => validateSettings({ ...defaultRelays(), active:'absent' }));
+});
+
+test('browser ICE uses the default transport without a query and preserves explicit TCP', () => {
+  const ice = [{ urls: ['stun:r.test:3478', 'turn:r.test:3478?transport=udp', 'turn:r.test:3478?transport=tcp', 'turns:r.test:5349?transport=tcp'], username: 'test', credential: 'test' }];
+  assert.deepEqual(browserIceServers(ice, () => false)[0].urls, ['stun:r.test:3478', 'turn:r.test:3478', 'turns:r.test:5349']);
+  assert.deepEqual(browserIceServers(ice, () => true)[0].urls, ['stun:r.test:3478', 'turn:r.test:3478', 'turn:r.test:3478?transport=tcp', 'turns:r.test:5349']);
+  assert.equal(browserIceServers([{ urls:'turn:r.test:3478?transport=tcp' }], () => false).length, 0);
 });

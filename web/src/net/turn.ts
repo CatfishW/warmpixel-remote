@@ -75,12 +75,49 @@ export function validateSettings(raw: RelaySettings): RelaySettings {
   return { revision: raw.revision, active: raw.active, fallback: raw.fallback, force: raw.force, nodes };
 }
 
+let explicitTcpSupported: boolean | undefined;
+function supportsExplicitTcp(): boolean {
+  if (explicitTcpSupported === undefined) {
+    // Some WebKit versions reject every TURN query. Construction validates the
+    // URI synchronously; without gathering this check sends no network traffic.
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'turn:127.0.0.1:3478?transport=tcp', username: 'check', credential: 'check' }] });
+      pc.close();
+      explicitTcpSupported = true;
+    } catch (e) {
+      if (!(e instanceof DOMException) || e.name !== 'SyntaxError') throw e;
+      explicitTcpSupported = false;
+    }
+  }
+  return explicitTcpSupported;
+}
+
+export function browserIceServers(servers: RTCIceServer[], supportsTcp = supportsExplicitTcp): RTCIceServer[] {
+  const result: RTCIceServer[] = [];
+  for (const s of servers) {
+    const urls = new Set<string>();
+    for (const url of Array.isArray(s.urls) ? s.urls : [s.urls]) {
+      if (!/^turns?:/i.test(url)) { urls.add(url); continue; }
+      const { mode, authority, address } = turnEndpoint(url);
+      if (mode === 'udp') urls.add('turn:' + authority);
+      else if (mode === 'tls') urls.add('turns:' + authority);
+      else if (supportsTcp()) urls.add(address);
+    }
+    if (urls.size) result.push({ ...s, urls: [...urls] });
+  }
+  return result;
+}
+
+export const unsupportedTurn = '当前浏览器无法使用此 TURN 传输方式，请选择 UDP 或已启用 TLS 的节点';
+
 export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: AbortSignal): Promise<number> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('测试已取消')); return; }
     if (!servers.length) { reject(new Error('节点没有提供 TURN 中继')); return; }
+    const iceServers = browserIceServers(servers);
+    if (!iceServers.length) { reject(new Error(unsupportedTurn)); return; }
     const start = performance.now();
-    const pc = new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: 'relay' });
+    const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: 'relay' });
     let settled = false;
     const finish = (error?: string) => {
       if (settled) return;

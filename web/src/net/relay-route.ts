@@ -1,4 +1,4 @@
-import { normalizeNode, probeTurn, turnEndpoint, type RelayNode, type RelaySettings } from './turn.ts';
+import { browserIceServers, unsupportedTurn, normalizeNode, probeTurn, turnEndpoint, type RelayNode, type RelaySettings } from './turn.ts';
 import { toWS, type IceServerX } from './signal.ts';
 
 type Route = { servers: RTCIceServer[]; force: boolean; name: string; fallback: boolean };
@@ -89,13 +89,15 @@ export async function routeFor(cfg: RelaySettings, system: IceServerX[], signal:
   const n = cfg.nodes.find(item => item.id === cfg.active);
   const normal = { servers: system, name: '', force: cfg.force, fallback: false };
   const systemRoute = (fallback: boolean) => {
-    const hasTurn = system.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turns?:/i.test(u)));
+    const servers = browserIceServers(system);
+    const hasTurn = servers.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turns?:/i.test(u)));
     if (cfg.force && !hasTurn) throw new Error(fallback ? '所选节点不可用，信令服务器也没有备用 TURN 中继' : '当前信令服务器没有提供 TURN 中继');
-    return { ...normal, fallback };
+    return { ...normal, servers, fallback };
   };
   if (!n) return systemRoute(false);
   try {
-    const servers = await nodeServers(n, signal);
+    const servers = browserIceServers(await nodeServers(n, signal));
+    if (!servers.length) throw new Error(unsupportedTurn);
     if (cfg.fallback || cfg.force) await probeTurn(servers, 4000, signal);
     return { servers, name: n.name, force: cfg.force, fallback: false };
   } catch (e) {

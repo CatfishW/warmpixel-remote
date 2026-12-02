@@ -6,6 +6,7 @@ import wasmURL from '../generated/client_bg.wasm?url';
 import type { MotionKind } from '../input/proto.ts';
 import { Signal, rankRelays, pickIce } from './signal.ts';
 import { readRelaySettings } from './relay-store.ts';
+import { browserIceServers } from './turn.ts';
 import { routeFor } from './relay-route.ts';
 import { loadAccount } from './account.ts';
 
@@ -184,7 +185,7 @@ export class RemoteSession extends EventTarget {
       if (!route.name && route.servers.length) {
         // System relays are probed only when the selected route permits them.
         void rankRelays(ice).then(rank => {
-          if (!this.pc && !signal.aborted) route.servers = pickIce(ice, rank);
+          if (!this.pc && !signal.aborted) route.servers = browserIceServers(pickIce(ice, rank));
         }).catch(() => {});
       }
       return route;
