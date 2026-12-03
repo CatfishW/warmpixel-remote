@@ -1,16 +1,14 @@
 package com.warmpixel.remote
 
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Bundle
-import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -189,24 +187,13 @@ class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
                 return
             }
-            val installer = ctx.packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-            params.setAppPackageName(ctx.packageName)
-            val id = installer.createSession(params)
-            try {
-                installer.openSession(id).use { session ->
-                    session.openWrite("base.apk", 0, apk.length()).use { out ->
-                        apk.inputStream().use { it.copyTo(out) }
-                        session.fsync(out)
-                    }
-                    val intent = Intent(ctx, InstallStatusActivity::class.java)
-                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-                    session.commit(PendingIntent.getActivity(ctx, id, intent, flags).intentSender)
-                }
-            } catch (e: Exception) {
-                runCatching { installer.abandonSession(id) }
-                throw e
-            }
+            // Start the allowed system confirmation directly from the foreground
+            // activity in response to the user's tap.
+            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".updates", apk)
+            val openInstaller = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            activity.startActivity(openInstaller)
             set(JSONObject(state.toString()).put("state", "installing"))
         } catch (e: Exception) {
             set(JSONObject().put("state", "error").put("error", "无法启动安装，请重新检查更新。${e.message.orEmpty()}"))
@@ -216,17 +203,5 @@ class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
     companion object {
         init { System.loadLibrary("wpr") }
         private val publicKey = Base64.decode("HsImpOTMiJUpwzNOeNUCd6EtlQBTqkA7kRTqKkHiRo8=", Base64.DEFAULT)
-    }
-}
-
-// Only PackageInstaller receives the pending intent for this non-exported activity.
-class InstallStatusActivity : android.app.Activity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE) == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)?.let { startActivity(it) }
-        }
-        finish()
     }
 }

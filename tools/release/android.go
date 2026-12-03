@@ -72,7 +72,9 @@ func updateAndroidEntry(body []byte, apk file, version string, code int, notes s
 		return nil, fmt.Errorf("current release is missing its desktop version")
 	}
 	var current struct {
-		VersionCode int `json:"versionCode"`
+		VersionCode int    `json:"versionCode"`
+		VersionName string `json:"versionName"`
+		Notes       string `json:"notes"`
 	}
 	if err := json.Unmarshal(m["android"], &current); err != nil {
 		return nil, err
@@ -92,6 +94,9 @@ func updateAndroidEntry(body []byte, apk file, version string, code int, notes s
 	m["android"], _ = json.Marshal(map[string]any{"versionCode": code, "versionName": version, "notes": notes})
 	var desktopNotes string
 	_ = json.Unmarshal(m["notes"], &desktopNotes)
+	if current.VersionName != "" {
+		desktopNotes = strings.TrimSpace(strings.TrimPrefix(desktopNotes, "安卓版 "+current.VersionName+" · "+current.Notes))
+	}
 	// Older Android versions read the shared title and notes. Include the actual
 	// app version at the start of their release notes while retaining desktop notes.
 	m["notes"], _ = json.Marshal(strings.TrimSpace("安卓版 " + version + " · " + notes + "\n" + desktopNotes))

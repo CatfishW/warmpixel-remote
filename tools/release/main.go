@@ -30,7 +30,7 @@ const keyPath = "deploy/.keys/update-ed25519.key"
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: release keygen | manifest -version X [-notes …] [-dir dist/release] [-android-code N]")
+		log.Fatal("usage: release keygen | pubkey | manifest [options] | android-manifest [options]")
 	}
 	switch os.Args[1] {
 	case "keygen":

@@ -44,4 +44,15 @@ func TestUpdateAndroidEntry(t *testing.T) {
 	if _, err := updateAndroidEntry(body, apk, "0.5.2", 502, ""); err == nil {
 		t.Fatal("accepted a non-increasing Android versionCode")
 	}
+	previous, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := updateAndroidEntry(previous, apk, "0.5.4", 504, "修复安装")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(next["notes"]) != `"安卓版 0.5.4 · 修复安装\n桌面更新"` {
+		t.Fatalf("previous Android notes carried over: %s", next["notes"])
+	}
 }

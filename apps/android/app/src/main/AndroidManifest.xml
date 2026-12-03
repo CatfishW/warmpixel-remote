@@ -12,7 +12,13 @@
         android:theme="@style/Theme.Warmpixel"
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="false">
-        <activity android:name=".InstallStatusActivity" android:exported="false" android:excludeFromRecents="true" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true"
