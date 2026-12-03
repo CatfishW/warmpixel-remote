@@ -94,6 +94,7 @@ export interface MenuProps {
   onLayouts: () => void;
   onEdit: () => void;
   onZoomReset: () => void;
+  onFit?: () => void;
   onRelease: () => void;
   openPanel: (p: string) => void;
   onClose: () => void;
@@ -173,9 +174,9 @@ export function Menu(m: MenuProps) {
               <Icon name="eye" size="sm" />
               {m.prefs.touchKeys !== false ? '隐藏键位' : '显示键位'}
             </button>
-            <button class="btn" onClick={m.onZoomReset} disabled={!m.zoomed}>
+            <button class="btn" onClick={m.onFit ?? m.onZoomReset} disabled={!m.onFit && !m.zoomed}>
               <Icon name="full" size="sm" />
-              缩放复位
+              {m.onFit ? '完整桌面' : '缩放复位'}
             </button>
           </div>
         </div>

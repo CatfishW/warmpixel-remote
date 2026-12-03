@@ -30,6 +30,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const [barVisible, setBarVisible] = useState(true);
   const [locked, setLocked] = useState(false);
   const [needTap, setNeedTap] = useState(false);
+  const [pictureReset, setPictureReset] = useState(0);
   const [hello, setHello] = useState<any>(s.hello);
   const viewing = s.viewOnly;
   const interactive = !!hello && !viewing;
@@ -106,10 +107,13 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     const v = video.current!;
     v.addEventListener('resize', measure);
     const surface = v.parentElement?.parentElement;
+    const observer = new ResizeObserver(measure);
+    if (surface) observer.observe(surface);
     surface?.addEventListener('scroll', measure, { passive: true });
     window.addEventListener('resize', measure);
     return () => {
       v.removeEventListener('resize', measure);
+      observer.disconnect();
       surface?.removeEventListener('scroll', measure);
       window.removeEventListener('resize', measure);
     };
@@ -401,6 +405,12 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     }
   };
 
+  const fitPicture = () => {
+    updPrefs({ scale: 'fit' });
+    setPictureReset((n) => n + 1);
+    setPanel(null);
+  };
+
   const slots: { id: PanelId | 'full' | 'game' | 'leave' | 'sep'; icon: string; label: string; hidden?: boolean }[] = [
     { id: 'display', icon: 'monitor', label: '画面与画质' },
     { id: 'keys', icon: 'keyboard', label: '快捷键 / 输入文字', hidden: !interactive },
@@ -431,7 +441,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       </div></div>
       {viewing && <span class="watch-badge" role="status"><Icon name="eye" size="sm" /> 只观看</span>}
       <img ref={curImg} alt="" style={{ position: 'fixed', left: 0, top: 0, display: 'none', pointerEvents: 'none', zIndex: 5, willChange: 'transform' }} />
-      {touch && interactive && <TouchLayer s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
+      {touch && interactive && <TouchLayer pictureReset={pictureReset} onFit={fitPicture} s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
       {showStats && <StatsOverlay s={s} stats={stats} hello={hello} />}
       {needTap && (
         <button class="btn accent ui-layer attn" style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 30 }} onClick={() => (video.current!.muted = false, video.current!.play(), setNeedTap(false))}>
@@ -447,7 +457,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       )}
       {shownPanel && (
         <div class={`ui-layer pop-wrap panel-${shownPanel} ${panelLeaving ? 'fold' : ''}`} key={shownPanel}>
-          {shownPanel === 'display' && <DisplayPanel video={video} onClose={() => setPanel(null)} onReselect={onReselect} s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
+          {shownPanel === 'display' && <DisplayPanel onFit={touch ? fitPicture : undefined} video={video} onClose={() => setPanel(null)} onReselect={onReselect} s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
           {shownPanel === 'keys' && <KeysPanel s={s} />}
           {shownPanel === 'files' && <FilesPanel s={s} />}
           {shownPanel === 'term' && <TermPanel s={s} />}

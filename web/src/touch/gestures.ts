@@ -26,7 +26,8 @@ export class Zoom {
 
   private view() {
     const v = this.video.current;
-    return { W: v?.clientWidth || innerWidth, H: (v?.clientHeight || innerHeight) - this.pad };
+    const surface = v?.closest<HTMLElement>('.video-surface');
+    return { W: surface?.clientWidth || v?.clientWidth || innerWidth, H: Math.max(1, (surface?.clientHeight || v?.clientHeight || innerHeight) - this.pad) };
   }
   /** Unzoomed picture rect (measured while the transform is identity). */
   base(): VideoGeom {

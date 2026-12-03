@@ -14,7 +14,7 @@ const Panel = ({ title, children, wide }: { title: string; children: any; wide?:
 );
 
 // ------------------------------------------------------------------ display / quality
-export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, video }: { video: RefObject<HTMLVideoElement>; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void; onReselect: () => void; onClose: () => void }) {
+export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, onFit, video }: { onFit?: () => void; video: RefObject<HTMLVideoElement>; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void; onReselect: () => void; onClose: () => void }) {
   const v = s.vstate;
   const displays: any[] = hello?.displays || [];
   const { res, fps, kbps, codec } = s.stats;
@@ -24,7 +24,10 @@ export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, v
     <section class="pop scroll display-panel" aria-label="画面与画质">
       <header class="display-heading">
         <h3>画面与画质</h3>
-        <button type="button" class="btn ghost sm icon-only" aria-label="关闭画面面板" onClick={onClose}><Icon name="close" size="sm" /></button>
+        <div class="row">
+          {onFit && <button type="button" class="btn sm" onClick={onFit}>完整桌面</button>}
+          <button type="button" class="btn ghost sm icon-only" aria-label="关闭画面面板" onClick={onClose}><Icon name="close" size="sm" /></button>
+        </div>
       </header>
       {displays.length > 1 && <label class="display-field">显示器
         <select class="input" value={v?.display} onChange={e => s.setVideo({ display: Number(e.currentTarget.value) })}>

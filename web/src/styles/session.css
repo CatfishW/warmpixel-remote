@@ -492,7 +492,11 @@ video { dynamic-range-limit: standard; }
 .code-feedback { margin: 0 0 12px; }
 .watch-badge { position: absolute; left: 14px; bottom: 16px; z-index: 20; background: var(--night-2); color: var(--cream); pointer-events: none; padding: 4px 10px; }
 .video-surface { position:absolute; inset:0; overflow:hidden; }
-.video-canvas { width:100%; height:100%; display:grid; place-items:center; }
+.video-canvas { position: relative; width: 100%; height: 100%; }
+/* The viewport sizes the video. Intrinsic video dimensions must never enlarge
+   the containing grid track between rotation and the next video frame. */
+.video-surface:not(.native-pixels) .video-canvas > video { position: absolute; inset: 0; }
+.native-pixels .video-canvas { display: grid; place-items: center; }
 .video-canvas > video { display:block; width:100%; height:100%; pointer-events:none; dynamic-range-limit:standard; }
 .video-surface.native-pixels { overflow:auto; overscroll-behavior:contain; }
 .native-pixels .video-canvas { width:max-content; height:max-content; min-width:100%; min-height:100%; }

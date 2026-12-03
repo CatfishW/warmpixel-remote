@@ -2,6 +2,7 @@
 // safe area). Kept clear: the session dock (always shown on touch, top centre,
 // x ≈ 18–82 %, y < ~66 px) and the floating control's default spot (left edge, ~30 %).
 import type { El, Kind, Layout } from './types.ts';
+import { cod23, officePro, officeNav } from './advanced-presets.ts';
 
 let n = 0;
 const E = (k: Kind, x: number, y: number, w: number, h: number, extra: Partial<El> = {}): El => ({ id: 'p' + (n++).toString(36), k, x, y, w, h, ...extra });
@@ -132,4 +133,4 @@ const gamepad: Layout = {
   ],
 };
 
-export const PRESETS: Layout[] = [office, fps, moba, rpg, racing, gamepad];
+export const PRESETS: Layout[] = [office, cod23, officePro, officeNav, fps, moba, rpg, racing, gamepad];

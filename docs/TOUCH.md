@@ -69,6 +69,9 @@ Warmpixel Remote 在触屏设备（`pointer: coarse`）上用 `web/src/touch/` �
 | 预设 | 内容 |
 | --- | --- |
 | 办公 | 底部一排：右键、复制 Ctrl+C、粘贴 Ctrl+V、撤销 Ctrl+Z、回车、Esc、Win；右侧滚轮条（横竖屏都可用） |
+| COD23 · 五指 | 横屏双拇指移动和转视角，左食指开镜／冲刺，右食指开火，右中指跳跃／滑铲／扑倒。 |
+| Mac 办公 · 进阶 | 左右分体 A–Z、四个修饰键、方向键和常用编辑键，中央保留触控板区域。 |
+| Mac 办公 · 系统与浏览 | 支持窗口、桌面、截图、浏览器标签、导航、缩放和常用文件操作。 |
 | FPS 射击 | WASD 摇杆（推到边缘 = Shift 冲刺）、右侧大视角区、开火（左键，按住可拖动瞄准）、瞄准（右键）、跳 Space、蹲（锁定 Ctrl）、换弹 R、E 交互、1–5 武器、Tab、Esc、切到「办公」 |
 | MOBA | 大号右键点按区（走位 / 攻击）、Q W E R、D F、左键、B 回城、空格镜头、1–3 物品、Tab、P 商店、Esc |
 | RPG / MMO | WASD 摇杆、视角区（拖动时按住右键 = 转镜头）、1–0 技能栏、J 任务 / I 背包 / M 地图、跳、Tab 选目标、左键、F 交互、Esc |
@@ -76,6 +79,16 @@ Warmpixel Remote 在触屏设备（`pointer: coarse`）上用 `web/src/touch/` �
 | 手柄 | 左摇杆 WASD、十字键（方向键）、右摇杆（鼠标视角）、A/B/X/Y → Space/E/R/Q、LB 右键 / RB 左键、Back(Tab) / Start(Esc) |
 
 预设按横屏手机（约 800×370 安全区）设计，避开了顶部中间的会话工具栏和左上角悬浮钮的默认位置。
+
+### 横屏显示完整桌面
+
+手机远控时，在「画面与画质」或悬浮钮菜单中点「完整桌面」。它会复位双指缩放和拖移，再等比容纳整张远端画面。需要放大检查细节时，可以双指缩放，也可以选择「等比铺满（裁边）」或「原始像素」。工具栏可以收起，键位可在悬浮钮中隐藏。
+
+### 五指 COD23 与五到六指 Mac 办公
+
+这两组预设以横屏设计，测试了 640×320 至 1024×600 的可用画面。COD23 指《Modern Warfare III（2023）》PC 键鼠操作。请在游戏的键鼠绑定里让互动、致命装备、近战和战地升级分别对应 `F`、`G`、`V`、`X`，其余按键可在键位编辑器中核对。`C` 控制蹲和滑铲，左 `Ctrl` 控制趴和扑倒。左食指可以在开镜与冲刺之间换位。[游戏官方键鼠设置](https://www.callofduty.com/guides/training/call-of-duty-modern-warfare-III-play-guides-training-controls-pc)
+
+Mac 办公主页面把 A–Z、逗号、句号、空格、退格和回车放在下半区。双拇指负责打字与触控板，食指和中指可按住上方的 `⌘`、`⌥`、`⇧`、`Ctrl` 或直接点击常用组合键。点「更多」进入系统与浏览页，点「字母」返回。浏览页覆盖标签切换、关闭与重开、地址、查找、进退、刷新、书签和缩放，系统区提供聚焦搜索、调度中心、切应用和截图。[Mac 快捷键](https://support.apple.com/zh-cn/102650) · [Safari 快捷键](https://support.apple.com/guide/safari/keyboard-shortcuts-and-gestures-cpsh003/mac) · [Chrome 快捷键](https://support.google.com/chrome/answer/157179?hl=zh-Hans)
 
 ### 保存与「每台电脑默认键位」
 

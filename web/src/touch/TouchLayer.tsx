@@ -32,6 +32,9 @@ export interface TouchProps {
   prefs: ViewPrefs;
   setPrefs: (p: Partial<ViewPrefs>) => void;
   openPanel: (p: string) => void;
+  /** Refit the remote desktop after an explicit request from the toolbar. */
+  pictureReset?: number;
+  onFit?: () => void;
   /** The remote picture element (apply CSS transform here for pinch-zoom / pan). */
   video: { current: HTMLVideoElement | null };
   /** Recompute geom after changing the video's transform. */
@@ -394,6 +397,11 @@ export function TouchLayer(props: TouchProps) {
     setMenu(false);
     toast('已松开所有按键');
   };
+  useEffect(() => {
+    eng.zoom.invalidate();
+    eng.placeCursor();
+  }, [eng, prefs.scale, props.pictureReset]);
+
   const mac = (s as any).hello?.host?.os === 'darwin';
 
   return (
@@ -414,6 +422,7 @@ export function TouchLayer(props: TouchProps) {
             onLayouts={() => (setPicker(true), setMenu(false))}
             onEdit={() => edit(layout)}
             onZoomReset={() => (eng.zoom.reset(), eng.placeCursor(), setMenu(false))}
+            onFit={props.onFit && (() => { props.onFit?.(); setMenu(false); })}
             onRelease={releaseKeys}
             openPanel={(p) => (setMenu(false), openPanel(p))}
             onClose={() => setMenu(false)}
