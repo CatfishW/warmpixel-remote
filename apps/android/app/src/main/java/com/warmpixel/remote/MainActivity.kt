@@ -2,7 +2,8 @@ package com.warmpixel.remote
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Intent
+import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -13,6 +14,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -25,7 +28,15 @@ import androidx.webkit.WebViewAssetLoader
  */
 class MainActivity : Activity() {
     private lateinit var web: WebView
+    private lateinit var frame: FrameLayout
+    private var dark = false
     private var inSession = false
+    private val updateTick = object : Runnable {
+        override fun run() {
+            if (!inSession) updater.check(false)
+            web.postDelayed(this, 60_000L)
+        }
+    }
     private val updater by lazy {
         Updater(this) { json ->
             runOnUiThread { web.evaluateJavascript("window.dispatchEvent(new CustomEvent('wpr-app-update',{detail:$json}))", null) }
@@ -50,7 +61,17 @@ class MainActivity : Activity() {
             loadWithOverviewMode = true
             setSupportZoom(false)
         }
-        web.setBackgroundColor(0xFFF3EAD8.toInt())
+        frame = FrameLayout(this)
+        frame.addView(web)
+        // Keep the entire scrolling viewport inside the system bars, including
+        // when a cutout moves to the side or the keyboard replaces the nav bar.
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        paintSystemBars()
         web.overScrollMode = WebView.OVER_SCROLL_NEVER
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -63,22 +84,51 @@ class MainActivity : Activity() {
         }
         web.webChromeClient = WebChromeClient()
         web.addJavascriptInterface(Bridge(), "WPRNative")
-        setContentView(web)
-        if (savedInstanceState != null) web.restoreState(savedInstanceState)
-        else web.loadUrl("https://appassets.androidplatform.net/assets/web/index.html")
-        updater.check(false)
+        setContentView(frame)
+        val version = updater.versionName()
+        if (savedInstanceState?.getString("appVersion") != version || web.restoreState(savedInstanceState) == null) {
+            web.loadUrl("https://appassets.androidplatform.net/assets/web/index.html?v=$version")
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        updater.check(false) // throttled to every 6 h
+        updater.returnedFromInstaller()
+        updateTick.run()
     }
 
+    override fun onPause() {
+        web.removeCallbacks(updateTick)
+        super.onPause()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun paintSystemBars() {
+        val light = !dark && !inSession
+        val background = if (inSession) Color.BLACK else if (dark) 0xFF1F1C18.toInt() else 0xFFF3EAD8.toInt()
+        frame.setBackgroundColor(background)
+        web.setBackgroundColor(background)
+        if (Build.VERSION.SDK_INT < 35) {
+            window.statusBarColor = background
+            window.navigationBarColor = if (Build.VERSION.SDK_INT >= 26) background else Color.BLACK
+        }
+        WindowInsetsControllerCompat(window, frame).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+    }
 
     inner class Bridge {
         @JavascriptInterface
+        fun theme(isDark: Boolean) = runOnUiThread {
+            dark = isDark
+            paintSystemBars()
+        }
+
+        @JavascriptInterface
         fun session(on: Boolean) = runOnUiThread {
             inSession = on
+            paintSystemBars()
             val c = WindowInsetsControllerCompat(window, web)
             @Suppress("DEPRECATION")
             val display = windowManager.defaultDisplay
@@ -95,6 +145,7 @@ class MainActivity : Activity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 c.show(WindowInsetsCompat.Type.systemBars())
             }
+            ViewCompat.requestApplyInsets(frame)
         }
 
         @JavascriptInterface
@@ -126,6 +177,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putString("appVersion", updater.versionName())
         web.saveState(outState)
     }
 }

@@ -4,6 +4,7 @@ declare global {
     __wprNative?: string;
     WPRNative?: {
       session(on: boolean): void;
+      theme?(dark: boolean): void;
       haptic(): void;
       platform(): string;
       appVersion?(): string;
@@ -69,6 +70,7 @@ export async function copyText(text: string): Promise<boolean> {
 /** Tell the desktop shell the page colour so the title bar strip matches the theme. */
 export function nativeTheme(bg: string) {
   try {
+    window.WPRNative?.theme?.(document.documentElement.dataset.theme === 'dark');
     window.webkit?.messageHandlers?.wpr?.postMessage({ t: 'theme', bg });
   } catch {}
 }

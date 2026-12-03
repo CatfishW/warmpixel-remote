@@ -1,0 +1,9 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- A single-colour monitor, heart and pointer for themed launchers. -->
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+        android:pathData="M31,31H75V34H78V56H72V37H34V64H57V70H55V74H61V78H40V74H49V70H31V67H28V34H31Z
+                          M41,44H44V41H50V44H54V41H60V44H63V50H60V53H57V56H54V59H50V56H47V53H44V50H41Z
+                          M62,55H65V58H68V61H71V64H74V67H77V70H71V73H74V78H69V75H66V72H65V74H62Z" />
+</vector>

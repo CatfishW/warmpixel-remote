@@ -103,7 +103,7 @@ export function HeroScene() {
       const r = box.getBoundingClientRect();
       if (!r.width || !r.height) return;
       const dpr = window.devicePixelRatio || 1;
-      const wide = r.width >= 720;
+      const wide = r.width >= 720 && window.innerWidth > 840;
       const dev = Math.max(1, Math.round((wide ? 3 : 2) * dpr)); // device px per cell — always an integer
       const css = dev / dpr;
       W = Math.ceil(r.width / css);

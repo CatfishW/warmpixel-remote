@@ -575,8 +575,10 @@ input[type='range']::-moz-range-thumb {
 
 /* ---- device tiles: lift on hover, press back down */
 .tile {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   background: var(--card);
-  padding: 14px;
   margin: var(--u);
   position: relative;
   box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--shadow);
@@ -592,10 +594,32 @@ input[type='range']::-moz-range-thumb {
   transform: none;
   box-shadow: var(--frame), var(--u) var(--u) 0 0 var(--shadow);
 }
-.tile-ic {
-  display: block;
-  flex: none;
+.tile-connect, .tile-actions button {
+  border: 0;
+  background: transparent;
+  touch-action: manipulation;
 }
+.tile-connect {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-content: start;
+  align-items: center;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 14px;
+  text-align: left;
+}
+.tile-ic { display: flex; grid-row: span 2; }
+.tile-name { grid-column: 2 / -1; min-width: 0; font-size: 17px; }
+.tile-status { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.tile-id { grid-column: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; }
+.tile-go { grid-column: 3; grid-row: 2; color: var(--sage-ink); font-size: 15px; white-space: nowrap; }
+.tile.is-off .tile-go { color: var(--ink-2); }
+.tile-meta { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
+.tile-meta .tag { padding: 1px 5px; }
+
 .tile.is-off .tile-ic {
   opacity: 0.5;
 }
@@ -618,21 +642,34 @@ input[type='range']::-moz-range-thumb {
     linear-gradient(var(--butter) 0 0) 0 9px / 3px 3px no-repeat;
 }
 .tile-actions {
-  position: absolute;
-  right: 4px;
-  top: 4px;
-  gap: 0;
-  opacity: 0.55;
-  transition: opacity var(--t-1) step-end;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 2px solid var(--paper-dot);
 }
-.tile:hover .tile-actions,
-.tile:focus-within .tile-actions {
-  opacity: 1;
+.tile-actions button {
+  position: relative;
+  display: flex;
+  min-height: 42px;
+  justify-content: center;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 2px;
+  font-size: 14px;
+  color: var(--ink-2);
 }
-.btn.fav.pop .icon {
+.tile-actions button + button { border-left: 2px solid var(--paper-dot); }
+.tile-actions button[aria-pressed='true'] { background: var(--butter-3); color: var(--ink); }
+.tile-actions button:hover, .tile-connect:hover { background: var(--card-2); }
+.tile-actions button:active, .tile-connect:active { background: var(--sage-3); color: var(--sage-ink); }
+.tile-actions button[aria-pressed='false'] .icon { filter: grayscale(1); }
+@media (pointer: coarse) {
+  .tile-actions button { min-height: 46px; }
+  .tile-actions .icon.sm { width: 20px; height: 20px; }
+}
+.tile-actions .fav.fav-pop .icon {
   animation: star-pop 420ms steps(6, end);
 }
-.btn.fav.pop::after {
+.tile-actions .fav.fav-pop::after {
   content: '';
   position: absolute;
   left: 50%;
@@ -890,16 +927,6 @@ input[type='range']::-moz-range-thumb {
   }
 }
 
-/* Device tile actions (fav / terminal / delete): with a mouse they appear on hover
-   over a card-coloured backing, so the name gets the full width at rest; on touch
-   screens they stay visible and the name keeps clear of them. */
-@media (hover: hover) {
-  .tile-actions { opacity: 0; background: var(--card); box-shadow: -8px 0 6px -2px var(--card); }
-  .tile:hover .tile-actions,
-  .tile:focus-within .tile-actions { opacity: 1; }
-}
-@media (hover: none) { .tile .tile-name { padding-right: 104px; } }
-
 /* ---- updates: version row, stepped progress bar, Android "new version" banner */
 .upd { display: grid; gap: 6px; }
 .upd-bar {
@@ -924,4 +951,17 @@ input[type='range']::-moz-range-thumb {
   padding: 10px 12px;
   background: var(--card);
   box-shadow: var(--frame), calc(2 * var(--u)) calc(2 * var(--u)) 0 0 var(--sage-3);
+}
+
+.upd > .row, .upd > .row > .row { flex-wrap: wrap; }
+.upd, .upd-banner, .modal { min-width: 0; overflow-wrap: anywhere; }
+.upd-banner .grow { min-width: 0; }
+@media (max-width: 480px) {
+  .upd-banner { gap: 6px; padding-inline: 8px; }
+  .upd-banner > .icon { display: none; }
+  .upd-banner .btn, .upd .btn, .modal-head .btn { min-height: 42px; }
+  .upd-banner .btn.icon-only, .modal-head .btn.icon-only { width: 42px; flex: none; }
+  .connect-card .btn.wide, .modal .btn.wide { white-space: normal; overflow-wrap: anywhere; }
+  .connect-card .seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .connect-card .seg > button { min-height: 44px; padding-inline: 4px; }
 }

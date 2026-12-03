@@ -9,6 +9,7 @@ import android.net.Uri
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import org.json.JSONObject
 import java.io.File
@@ -27,12 +28,12 @@ import kotlin.concurrent.thread
 class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
     private external fun verifyManifest(key: ByteArray, body: ByteArray, signature: ByteArray): Boolean
     private val bases = listOf("https://remote.warmpix.com/download/", "https://8.137.174.59:26421/wpr/download/")
-    private val prefs = ctx.getSharedPreferences("wpr-update", Context.MODE_PRIVATE)
     private val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
 
     @Volatile private var state = JSONObject().put("state", "")
     @Volatile private var busy = false
-    private var readyFile: File? = null
+    @Volatile private var readyFile: File? = null
+    @Volatile private var nextCheck = 0L
 
     fun stateJson(): String = state.toString()
 
@@ -49,18 +50,19 @@ class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
         return if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
     }
 
-    /** Checks at most every 6 h unless forced (the 检查更新 button). */
+    // Each new process revalidates the cached APK so its install button survives
+    // Android reclaiming the activity. An elapsed clock tolerates wall-clock changes.
     @Synchronized
     fun check(force: Boolean) {
-        if (busy) return
-        val now = System.currentTimeMillis()
-        if (!force && now - prefs.getLong("last", 0) < 6 * 3600_000L) return
+        if (busy || state.optString("state") == "installing") return
+        if (!force && SystemClock.elapsedRealtime() < nextCheck) return
         busy = true
         thread(name = "wpr-update") {
             try {
                 doCheck()
-                prefs.edit().putLong("last", now).apply()
+                nextCheck = SystemClock.elapsedRealtime() + 12 * 60_000L
             } catch (e: Exception) {
+                nextCheck = SystemClock.elapsedRealtime() + 60_000L
                 set(JSONObject().put("state", "error").put("error", e.message ?: e.toString()))
             } finally {
                 busy = false
@@ -167,26 +169,47 @@ class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    fun returnedFromInstaller() {
+        if (state.optString("state") == "installing" || state.optBoolean("needsPermission")) {
+            // A cancelled installer or a trip to Settings must leave a usable retry.
+            val ready = JSONObject(state.toString()).put("state", "ready")
+            if (Build.VERSION.SDK_INT < 26 || ctx.packageManager.canRequestPackageInstalls()) ready.remove("needsPermission")
+            set(ready)
+        }
+    }
+
     /** Opens the system installer for the downloaded APK. */
     fun install(activity: android.app.Activity) {
-        val apk = readyFile ?: return
-        if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
-            // First time: let the user allow "install unknown apps" for us, then come back.
-            activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
-            set(JSONObject(state.toString()).put("needsPermission", true))
-            return
+        if (busy || state.optString("state") != "ready") return
+        val apk = readyFile?.takeIf { it.isFile } ?: return check(true)
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && !ctx.packageManager.canRequestPackageInstalls()) {
+                set(JSONObject(state.toString()).put("needsPermission", true))
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName)))
+                return
+            }
+            val installer = ctx.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(ctx.packageName)
+            val id = installer.createSession(params)
+            try {
+                installer.openSession(id).use { session ->
+                    session.openWrite("base.apk", 0, apk.length()).use { out ->
+                        apk.inputStream().use { it.copyTo(out) }
+                        session.fsync(out)
+                    }
+                    val intent = Intent(ctx, InstallStatusActivity::class.java)
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                    session.commit(PendingIntent.getActivity(ctx, id, intent, flags).intentSender)
+                }
+            } catch (e: Exception) {
+                runCatching { installer.abandonSession(id) }
+                throw e
+            }
+            set(JSONObject(state.toString()).put("state", "installing"))
+        } catch (e: Exception) {
+            set(JSONObject().put("state", "error").put("error", "无法启动安装，请重新检查更新。${e.message.orEmpty()}"))
         }
-        val pi = ctx.packageManager.packageInstaller
-        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-        params.setAppPackageName(ctx.packageName)
-        val id = pi.createSession(params)
-        pi.openSession(id).use { s ->
-            s.openWrite("base.apk", 0, apk.length()).use { out -> apk.inputStream().use { it.copyTo(out) }; s.fsync(out) }
-            val intent = Intent(ctx, InstallStatusActivity::class.java)
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-            s.commit(PendingIntent.getActivity(ctx, 0, intent, flags).intentSender)
-        }
-        set(JSONObject(state.toString()).put("state", "installing"))
     }
 
     companion object {

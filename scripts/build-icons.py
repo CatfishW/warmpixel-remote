@@ -22,6 +22,13 @@ web_icon = b64encode((root / "web/public/icon-192.png").read_bytes()).decode("as
 )
 for density, size in zip(("mdpi","hdpi","xhdpi","xxhdpi","xxxhdpi"), (48,72,96,144,192)):
     icon(size, f"apps/android/app/src/main/res/mipmap-{density}/ic_launcher.png", True)
+# The launcher masks the centre of a 108 dp canvas. Keep the cursor and
+# monitor corners inside the circular safe area on round launchers.
+foreground = Image.new("RGBA", (432, 432))
+foreground.alpha_composite(art.resize((248, 248), Image.Resampling.LANCZOS), (92, 92))
+foreground_path = root / "apps/android/app/src/main/res/drawable-xxxhdpi/ic_launcher_foreground.png"
+foreground_path.parent.mkdir(parents=True, exist_ok=True)
+foreground.save(foreground_path)
 icon(1024,"apps/ios/WarmpixelRemote/Assets.xcassets/AppIcon.appiconset/icon-1024.png",True)
 icon(256,"packaging/linux/icon.png")
 art.save(root / "branding/remote.ico", sizes=[(s,s) for s in (16,24,32,48,64,128,256)])

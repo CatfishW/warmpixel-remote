@@ -44,6 +44,15 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const hideTimer = useRef(0);
   const [shownPanel, panelLeaving] = usePresence(panel, 120); // keep the popover mounted while it folds away
 
+  // The toolbar can wrap when controls arrive or a phone rotates.
+  useEffect(() => {
+    const root = wrap.current!;
+    const dock = root.querySelector<HTMLElement>('.dock')!;
+    const observer = new ResizeObserver(() => root.style.setProperty('--dock-height', `${dock.offsetHeight}px`));
+    observer.observe(dock);
+    return () => observer.disconnect();
+  }, []);
+
   // ---- media
   useEffect(() => {
     const v = video.current!;

@@ -9,7 +9,7 @@ import { setSound, sfx, soundOn } from './fx/sound.ts';
 import { Device, ViewPrefs, fmtId, loadDevices, removeDevice, savePrefs, syncAccount, syncDevices, upsertDevice } from '../store.ts';
 import { useLocalCode } from './useLocalCode.ts';
 import { api, events, isLocal, LocalState } from '../local.ts';
-import { appUpdates, copyText } from '../native.ts';
+import { appUpdates, copyText, nativeShell } from '../native.ts';
 import { Relays } from './Relays.tsx';
 import { AccountModal } from './Account.tsx';
 import { accountDevices, AccountDevice, loadAccount } from '../net/account.ts';
@@ -26,6 +26,7 @@ interface Props {
   busy: string;
 }
 
+const DEVICE_ICON: Record<string, string> = { darwin: 'laptop', windows: 'windows', linux: 'linux', ios: 'phone', android: 'phone' };
 const OS_LABEL: Record<string, string> = { darwin: 'macOS', windows: 'Windows', linux: 'Linux', ios: 'iOS', android: 'Android' };
 
 let booted = false; // the logo assembles only on the very first paint of the app
@@ -42,6 +43,9 @@ function useTheme(): ['light' | 'dark', () => void] {
 
 export function Home(p: Props) {
   const [devices, setDevices] = useState<Device[]>(loadDevices());
+  const shell = nativeShell();
+  const mobileApp = shell === 'android' || shell === 'ios';
+  const [manual, setManual] = useState(() => devices.length === 0);
   useEffect(() => {
     const on = (e: any) => setDevices(e.detail);
     window.addEventListener('wpr-devices', on);
@@ -108,6 +112,7 @@ export function Home(p: Props) {
     if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true, view ? 'view' : '');
     else if (acctIds.has(d.id)) p.connect(d.id, {}, true, view ? 'view' : ''); // same account: no code needed
     else {
+      setManual(true);
       setWatch(view);
       setCode(fmtId(d.id));
       setTimeout(() => pwRef.current?.focus(), 0);
@@ -139,8 +144,12 @@ export function Home(p: Props) {
   const isOn = (id: string) => online[id] ?? acctOnline[id] ?? false;
   const sorted = merged.sort((a, b) => Number(!!b.fav) - Number(!!a.fav) || Number(isOn(b.id)) - Number(isOn(a.id)) || b.last - a.last);
 
+  const switchable = mobileApp && sorted.length > 0;
+  const status = p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…';
+  const accountLabel = acct ? acct.user : '登录';
+
   return (
-    <div class={`screen home dither-in ${intro}`}>
+    <div class={`screen home dither-in ${intro} ${mobileApp ? 'mobile-home' : ''}`}>
       <div class="home-wrap">
         <header class="hero">
           <HeroScene />
@@ -155,13 +164,16 @@ export function Home(p: Props) {
               </div>
             </div>
             <div class="row hero-tools">
-              <span class="status-chip small" title={p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…'}>
-                <span class={`lamp ${p.sig ? 'on' : p.sigError ? 'off' : 'wait'}`} />
-                <span class="status-text">{p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…'}</span>
-              </span>
-              <button class={`btn sm acct-btn ${acct ? 'active' : ''}`} title={acct ? '我的账号 · 设备自动同步' : '登录 / 注册，同步保存的设备'} onClick={() => setAcctOpen(true)}>
-                <Icon name={acct ? 'link' : 'lock'} size="sm" /> {acct ? acct.user : '登录'}
-              </button>
+              <div class="hero-identity">
+                <span class="status-chip small" title={status} aria-label={status}>
+                  <span class={`lamp ${p.sig ? 'on' : p.sigError ? 'off' : 'wait'}`} />
+                  <span class="status-text ellipsis">{status}</span>
+                  <span class="status-short">{p.sig ? '已连接' : p.sigError ? '离线' : '连接中'}</span>
+                </span>
+                <button class={`btn sm acct-btn ${acct ? 'active' : ''}`} title={acct ? accountLabel : '登录 / 注册，同步保存的设备'} onClick={() => setAcctOpen(true)}>
+                  <Icon name={acct ? 'link' : 'lock'} size="sm" /><span class="ellipsis">{accountLabel}</span>
+                </button>
+              </div>
               <button class="btn icon-only" title={theme === 'dark' ? '切换到浅色' : '切换到深色'} aria-label="切换深浅色" onClick={toggleTheme}>
                 <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
               </button>
@@ -173,9 +185,15 @@ export function Home(p: Props) {
         </header>
 
         <AppUpdateBanner />
-        <div class="home-grid stagger">
+        {switchable && (
+          <div class="seg mobile-switch" role="group" aria-label="连接方式">
+            <button aria-pressed={!manual} class={!manual ? 'on' : ''} onClick={() => setManual(false)}>我的设备</button>
+            <button aria-pressed={manual} class={manual ? 'on' : ''} onClick={() => setManual(true)}>输入代码</button>
+          </div>
+        )}
+        {(!switchable || manual) && <div class="home-grid stagger">
           <section class="card connect-card" style={stagger(0)}>
-            <div class="eyebrow">远程控制</div>
+            {!mobileApp && <div class="eyebrow">远程控制</div>}
             <h2 style={{ marginTop: 4 }}>连接到另一台设备</h2>
             <div class="field">
               <label>对方设备代码</label>
@@ -215,26 +233,22 @@ export function Home(p: Props) {
               <Icon name={watch ? 'eye' : 'link'} /> {p.busy || (watch ? '开始观看' : '连接')}
             </button>
             <button class="btn ghost wide" style={{ marginTop: 6 }} disabled={!p.sig || !!p.busy} onClick={() => go(true)}>
-              {watch ? '没有验证码？请求观看（由对方确认）' : '没有验证码？请求控制（由对方确认）'}
+              {mobileApp ? (watch ? '无验证码 · 请求观看' : '无验证码 · 请求控制') : (watch ? '没有验证码？请求观看（由对方确认）' : '没有验证码？请求控制（由对方确认）')}
             </button>
             {!watch && <details class="connection-extras"><summary>更多连接方式</summary>
               <button class="btn wide" disabled={!p.sig || !!p.busy} onClick={() => go(false, 'terminal')}><Icon name="terminal" size="sm" />终端连接</button>
             </details>}
           </section>
-          <div style={stagger(1)} class="stack">
+          {!mobileApp && <div style={stagger(1)} class="stack">
             {isLocal() ? <LocalPanel /> : <GetAppPanel />}
-          </div>
-        </div>
+          </div>}
+        </div>}
 
-        <section class="devices">
-          <div class="row between section-head">
-            <div>
-              <div class="eyebrow">设备列表</div>
-              <div class="big">我的设备</div>
-            </div>
-            {devices.length > 0 && <span class="small dim">点一下即可连接</span>}
-          </div>
-          {devices.length === 0 ? (
+        {(!mobileApp || (switchable && !manual)) && <section class="devices" aria-label="我的设备">
+          {!mobileApp && <div class="row between section-head">
+            <div class="big">我的设备</div>
+          </div>}
+          {sorted.length === 0 ? (
             <div class="well empty">
               <EmptyDevicesArt />
               <div>
@@ -247,59 +261,47 @@ export function Home(p: Props) {
           ) : (
             <div class="tiles stagger">
               {sorted.map((d, i) => (
-                <div
-                  key={d.id}
-                  class={`tile ${isOn(d.id) ? 'is-on' : 'is-off'} ${d.fav ? 'is-fav' : ''}`}
-                  style={stagger(i + 2)}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => quick(d)}
-                  onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget && (e.preventDefault(), quick(d))}
-                >
-                  <div class="row" style={{ gap: 12, alignItems: 'flex-start' }}>
-                    <span class="tile-ic">
-                      <Icon name={d.os === 'ios' || d.os === 'android' ? 'phone' : 'monitor'} size="lg" />
+                <article key={d.id} class={`tile ${isOn(d.id) ? 'is-on' : 'is-off'} ${d.fav ? 'is-fav' : ''}`} style={stagger(i + 2)}>
+                  <button class="tile-connect" title={d.note || d.name || fmtId(d.id)} onClick={() => quick(d)}>
+                    <span class="tile-ic"><Icon name={DEVICE_ICON[d.os || ''] || 'monitor'} size="lg" /></span>
+                    <span class="tile-name ellipsis">{d.note || d.name || '未命名设备'}</span>
+                    <span class="tile-id small dim">
+                      <span class="mono">{fmtId(d.id)}</span>
+                      <span class="tile-status"><span class={`lamp ${isOn(d.id) ? 'on pulse' : 'off'}`} />{isOn(d.id) ? '在线' : '离线'}</span>
                     </span>
-                    <div class="grow">
-                      <div class="ellipsis tile-name">{d.note || d.name || '未命名设备'}</div>
-                      <div class="small mono dim">{fmtId(d.id)}</div>
-                      {d.version && <div class="small dim">上次连接 v{d.version}</div>}
-                      <div class="small row" style={{ gap: 8, marginTop: 6 }}>
-                        <span class={`lamp ${isOn(d.id) ? 'on pulse' : 'off'}`} />
-                        <span class="dim">{isOn(d.id) ? '在线' : '离线'}</span>
-                        {d.os && <span class="faint">{OS_LABEL[d.os] || d.os}</span>}
-                        {d.pairing && <span class="tag sage">免密</span>}
-                        {acctIds.has(d.id) && <span class="tag">账号</span>}
-                      </div>
-                    </div>
-                  </div>
-                  <div class="tile-actions row" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                    <span class="tile-go">{watch ? '观看' : '连接'} ›</span>
+                    {(d.os || d.version || d.pairing || acctIds.has(d.id)) && <span class="tile-meta small dim">
+                      {d.os && <span>{OS_LABEL[d.os] || d.os}</span>}
+                      {d.version && <span title="上次连接的被控端版本">v{d.version}</span>}
+                      {d.pairing && <span class="tag sage">免密</span>}
+                      {acctIds.has(d.id) && <span class="tag">账号</span>}
+                    </span>}
+                  </button>
+                  <div class="tile-actions">
+                    <button title="只观看此设备" onClick={() => quick(d, true)}><Icon name="eye" size="sm" />只观看</button>
                     <button
-                      class={`btn ghost sm icon-only fav ${favPop === d.id ? 'pop' : ''}`}
-                      key={favPop === d.id ? 'p' + d.fav : 'f'}
+                      class={`fav ${favPop === d.id ? 'fav-pop' : ''}`}
+                      key={d.fav ? 'saved' : 'unsaved'}
+                      aria-pressed={!!d.fav}
                       title={d.fav ? '取消收藏' : '收藏'}
-                      aria-label={d.fav ? '取消收藏' : '收藏'}
                       onClick={() => {
                         setFavPop(d.fav ? '' : d.id);
                         if (!d.fav) sfx('pop');
                         setDevices(upsertDevice({ ...d, fav: !d.fav, last: d.last }));
                       }}
                     >
-                      <Icon name={d.fav ? 'star' : 'plus'} size="sm" />
+                      <Icon name="star" size="sm" />{d.fav ? '已收藏' : '收藏'}
                     </button>
-                    <button class="btn ghost sm icon-only" title="只观看此设备" aria-label="只观看此设备" onClick={() => quick(d, true)}>
-                      <Icon name="eye" size="sm" />
-                    </button>
-                    <button class="btn ghost sm icon-only" title="删除" aria-label="删除" onClick={() => confirm(`删除 ${d.name || d.id}？`) && setDevices(removeDevice(d.id))}>
-                      <Icon name="close" size="sm" />
+                    <button title="删除设备" onClick={() => confirm(`删除 ${d.name || d.id}？`) && setDevices(removeDevice(d.id))}>
+                      <Icon name="trash" size="sm" />删除
                     </button>
                   </div>
-                </div>
+                </article>
               ))}
             </div>
           )}
-        </section>
-        <footer class="small faint home-foot">画面与密码只在两台设备之间传输 · 服务器只负责牵线</footer>
+        </section>}
+        {!mobileApp && <footer class="small faint home-foot">画面与密码只在两台设备之间传输 · 服务器只负责牵线</footer>}
       </div>
       {acctOpen && <AccountModal onClose={() => setAcctOpen(false)} />}
       {settings && <SettingsModal prefs={p.prefs} setPrefs={p.setPrefs} onClose={() => setSettings(false)} />}

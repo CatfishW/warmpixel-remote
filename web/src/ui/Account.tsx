@@ -49,7 +49,7 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
         <div class="well" style={{ marginBottom: 14 }}>
           <div class="row" style={{ gap: 10 }}>
             <span class="lamp on" />
-            <span class="big">{acct.user}</span>
+            <span class="big account-address">{acct.user}</span>
           </div>
           <div class="small dim" style={{ marginTop: 6 }}>
             已保存的设备会在所有登录此账号的设备间自动同步。

@@ -23,6 +23,17 @@
 | iPhone / iPad，iOS 16+ | 支持 | — | Safari 网页版可直接使用。原生版本通过 TestFlight 分发 |
 | 桌面浏览器 | 支持 | — | HTTPS 网页，打开即加载已发布版本 |
 
+## Android 手机与平板
+
+有常用设备时，打开应用即可在「我的设备」中点击设备连接，也可以直接选择「只观看」。连接新电脑时切到「输入代码」。长账号会在标题栏缩略，点击账号可查看完整地址。横屏会收起顶部场景，为设备列表和输入框留出空间。
+
+<p align="center">
+  <img src="docs/images/android-devices.png" width="280" alt="Android 浅色设备列表，使用示例账号和设备" />
+  <img src="docs/images/android-dark.png" width="280" alt="Android 深色设备列表，使用示例账号和设备" />
+</p>
+
+从 0.5.2 起，Android 会在启动时以及停留在前台且没有远控会话时定期检查更新。也可在「设置 → App 更新」手动检查。下载并验证完成后，点「安装」并在系统界面确认。旧版可直接覆盖安装同签名 APK，保留本地设置和已保存的设备。[下载 Android 安装包](https://remote.warmpix.com/download/files/WarmpixelRemote.apk)
+
 ## 只观看与画面修复
 
 首页可选择「远程控制」或「只观看」。被控端可以对新连接强制只观看，也可以在批准请求时单独授予观看权限。桌面小字可以在画质面板选择「文字优先」和「原始像素」。同一面板提供观看亮度、刷新画面和重新选线。Windows HDR 源在支持的显卡上先完成高光映射，再发送 SDR 视频。[使用说明](docs/DISPLAY.md)
