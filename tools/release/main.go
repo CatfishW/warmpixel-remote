@@ -2,6 +2,7 @@
 //
 //	go run ./tools/release keygen                     # once; writes deploy/.keys/update-ed25519.key
 //	go run ./tools/release manifest -version 0.2.0 -notes "…" -dir dist/release
+//	go run ./tools/release android-manifest -base dist/live/latest.json -apk dist/android/new.apk -version 0.5.3 -dir dist/android-feed
 //
 // manifest reads dist/release/files/*, writes dist/release/latest.json and
 // latest.json.sig (detached base64 Ed25519). Clients verify with the public key
@@ -58,6 +59,20 @@ func main() {
 			log.Fatal("-version required")
 		}
 		manifest(*version, *notes, *dir, *androidCode)
+	case "android-manifest":
+		fs := flag.NewFlagSet("android-manifest", flag.ExitOnError)
+		base := fs.String("base", "", "signed current latest.json, with its .sig alongside")
+		apk := fs.String("apk", "", "verified Android release APK")
+		version := fs.String("version", "", "Android release version")
+		notes := fs.String("notes", "", "Android release notes")
+		dir := fs.String("dir", "", "destination directory for the updated manifest pair")
+		fs.Parse(os.Args[2:])
+		if *base == "" || *apk == "" || *version == "" || *dir == "" {
+			log.Fatal("-base, -apk, -version and -dir required")
+		}
+		if err := publishAndroidManifest(*base, *apk, *version, *notes, *dir); err != nil {
+			log.Fatal(err)
+		}
 	default:
 		log.Fatalf("unknown command %q", os.Args[1])
 	}
@@ -103,18 +118,11 @@ func manifest(version, notes, dir string, androidCode int) {
 				name = notarized
 			}
 		}
-		p := filepath.Join(dir, "files", name)
-		f, err := os.Open(p)
+		f, err := packageFile(filepath.Join(dir, "files", name), "files/"+version+"/"+name)
 		if err != nil {
 			log.Fatalf("missing release package %s: %v", name, err)
 		}
-		h := sha256.New()
-		n, err := io.Copy(h, f)
-		f.Close()
-		if err != nil {
-			log.Fatal(err)
-		}
-		files[plat] = file{URL: "files/" + version + "/" + name, SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}
+		files[plat] = f
 	}
 	m := map[string]any{
 		"version": version,
@@ -123,14 +131,32 @@ func manifest(version, notes, dir string, androidCode int) {
 		"files":   files,
 		"android": map[string]int{"versionCode": androidCode},
 	}
-	body, _ := json.MarshalIndent(m, "", "  ")
-	body = append(body, '\n')
-	sig := ed25519.Sign(key, body)
-	if err := os.WriteFile(filepath.Join(dir, "latest.json"), body, 0o644); err != nil {
-		log.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "latest.json.sig"), []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644); err != nil {
+	if err := writeManifest(dir, m, key); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("latest.json: version %s, %d packages, signed\n", version, len(files))
+}
+
+func packageFile(path, url string) (file, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return file{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return file{URL: url, SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}, err
+}
+
+func writeManifest(dir string, manifest any, key ed25519.PrivateKey) error {
+	body, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	sig := ed25519.Sign(key, body)
+	if err := os.WriteFile(filepath.Join(dir, "latest.json"), body, 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "latest.json.sig"), []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644)
 }

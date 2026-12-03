@@ -106,9 +106,10 @@ class Updater(private val ctx: Context, private val emit: (String) -> Unit) {
             } catch (e: Exception) { lastErr = e }
         }
         val man = m ?: throw (lastErr ?: Exception("无法获取更新信息"))
-        val code = man.optJSONObject("android")?.optLong("versionCode") ?: 0
-        val version = man.optString("version")
-        val notes = man.optString("notes")
+        val androidRelease = man.optJSONObject("android")
+        val code = androidRelease?.optLong("versionCode") ?: 0
+        val version = androidRelease?.optString("versionName", man.optString("version")) ?: man.optString("version")
+        val notes = androidRelease?.optString("notes", man.optString("notes")) ?: man.optString("notes")
         if (code <= versionCode()) {
             set(JSONObject().put("state", "latest").put("latest", version)); return
         }
