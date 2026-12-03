@@ -402,7 +402,7 @@ input[type='range'] {
 }
 input[type='range']::-webkit-slider-runnable-track {
   height: 9px;
-  background: linear-gradient(90deg, var(--sage) calc(var(--v, 0.5) * 100%), var(--well) 0);
+  background: linear-gradient(90deg, var(--sage) calc(7.5px + (100% - 15px) * var(--v, 0.5)), var(--well) 0);
   box-shadow: var(--frame);
 }
 input[type='range']::-webkit-slider-thumb {

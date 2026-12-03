@@ -638,5 +638,5 @@ export function Icon({ name, size, class: cls }: { name: IconName | string; size
 
 /** Product mark from the platform icon set. */
 export function Mark({ size = 36 }: { size?: number; anim?: boolean }) {
-  return h('img', { class: 'mark', src: './icon-192.png', width: size, height: size, alt: '' });
+  return h('img', { class: 'mark', src: './icon-192.png?art=heart', width: size, height: size, alt: '' });
 }

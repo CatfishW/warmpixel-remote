@@ -1,3 +1,4 @@
+import { holdUpdateDuringSession } from '../local.ts';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { nativeSession } from '../native.ts';
 import { Home } from './Home.tsx';
@@ -24,7 +25,10 @@ export function App() {
   const [sigErr, setSigErr] = useState('');
   const [sess, setSess] = useState<RemoteSession | null>(null);
   // Native shells: immersive full-screen + keep-awake while a session is open.
-  useEffect(() => nativeSession(!!sess), [sess]);
+  useEffect(() => {
+    nativeSession(!!sess);
+    if (sess) return holdUpdateDuringSession();
+  }, [sess]);
   const [busy, setBusy] = useState('');
   const sigRef = useRef<Signal | null>(null);
   // connect overlay + session outro (visual only)

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'preact/hooks';
 import { RemoteSession, platformName } from '../net/session.ts';
+import { pictureRect } from '../net/video-geometry.ts';
 import { videoRequest } from '../net/video-settings.ts';
 import * as P from '../input/proto.ts';
 import { Icon } from './icons.tsx';
@@ -80,7 +81,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     return () => v.cancelVideoFrameCallback?.(id);
   }, [s]);
 
-  // ---- geometry of the visible picture (object-fit: contain)
+  // Pointer and touch coordinates use the same layout as the rendered picture.
   const measure = useCallback(() => {
     const v = video.current;
     if (!v) return;
@@ -89,14 +90,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       v.style.width = v.videoWidth / dpr + 'px';
       v.style.height = v.videoHeight / dpr + 'px';
     } else { v.style.width = '100%'; v.style.height = '100%'; }
-    const r = v.getBoundingClientRect();
-    const vw = v.videoWidth || 16, vh = v.videoHeight || 9;
-    if (prefs.scale === 'fill') {
-      geom.current = { x: r.left, y: r.top, w: r.width, h: r.height };
-      return;
-    }
-    const k = Math.min(r.width / vw, r.height / vh);
-    geom.current = { x: r.left + (r.width - vw * k) / 2, y: r.top + (r.height - vh * k) / 2, w: vw * k, h: vh * k };
+    geom.current = pictureRect(v.getBoundingClientRect(), v.videoWidth, v.videoHeight, prefs.scale);
   }, [prefs.scale]);
   useEffect(() => {
     measure();
@@ -145,6 +139,10 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     };
   }, [requestVideo, prefs.quality]);
 
+  useEffect(() => {
+    if (hello?.host) upsertDevice({ id: s.hostId, name: hello.host.name, os: hello.host.os, version: hello.host.ver });
+  }, [hello, s.hostId]);
+
   // ---- control messages
   useEffect(() => {
     const on = (t: string, f: (m: any) => void) => {
@@ -155,7 +153,6 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     const offs = [
       on('hello', (m) => {
         setHello(m);
-        upsertDevice({ id: s.hostId, name: m.host?.name, os: m.host?.os });
         requestVideo();
         if (prefs.clipboard) pushClipboard();
       }),
@@ -420,7 +417,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     <div class="session" onPointerMove={viewing ? e => revealBar(e.clientY) : undefined} ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', cursor: !interactive || touch || prefs.cursor === 'embed' ? 'default' : 'none', touchAction: viewing ? 'auto' : 'none' }}>
       <div class={`video-surface ${prefs.scale === '1:1' ? 'native-pixels' : ''}`}><div class="video-canvas">
         <video ref={video} playsInline autoPlay disablePictureInPicture
-          style={{ objectFit: prefs.scale === 'fill' ? 'fill' : 'contain',
+          style={{ objectFit: prefs.scale === 'cover' ? 'cover' : prefs.scale === 'stretch' ? 'fill' : 'contain',
             filter: prefs.brightness !== 100 ? `brightness(${Math.max(50, Math.min(120, prefs.brightness || 100))}%)` : undefined }} />
       </div></div>
       {viewing && <span class="watch-badge" role="status"><Icon name="eye" size="sm" /> 只观看</span>}
@@ -440,8 +437,8 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
         </div>
       )}
       {shownPanel && (
-        <div class={`ui-layer pop-wrap ${panelLeaving ? 'fold' : ''}`} key={shownPanel} style={{ position: 'fixed', left: '50%', top: 72, transform: 'translateX(-50%)', zIndex: 40, width: shownPanel === 'term' || shownPanel === 'files' ? 'min(900px, 96vw)' : 'min(520px, 96vw)', maxHeight: 'calc(100vh - 90px)', display: 'flex' }}>
-          {shownPanel === 'display' && <DisplayPanel onReselect={onReselect} s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
+        <div class={`ui-layer pop-wrap panel-${shownPanel} ${panelLeaving ? 'fold' : ''}`} key={shownPanel}>
+          {shownPanel === 'display' && <DisplayPanel video={video} onClose={() => setPanel(null)} onReselect={onReselect} s={s} hello={hello} prefs={prefs} setPrefs={updPrefs} />}
           {shownPanel === 'keys' && <KeysPanel s={s} />}
           {shownPanel === 'files' && <FilesPanel s={s} />}
           {shownPanel === 'term' && <TermPanel s={s} />}

@@ -341,6 +341,13 @@ static NSColor *hex_color(NSString *hex) {
 void wpr_app_run(const char *url, int show) {
 	@autoreleasepool {
 		[NSApplication sharedApplication];
+		NSBundle *bundle = NSBundle.mainBundle;
+		NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleIconFile"];
+		if (name.length) {
+			NSURL *url = [bundle URLForResource:name.stringByDeletingPathExtension withExtension:@"icns"];
+			NSImage *image = url ? [[NSImage alloc] initWithContentsOfURL:url] : nil;
+			if (image) { NSApp.applicationIconImage = image; [NSApp.dockTile display]; }
+		}
 		g_app = [WPRAppDelegate new];
 		g_app.url = [NSString stringWithUTF8String:url];
 		NSApp.delegate = g_app;

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CatfishW/warmpixel-remote/internal/host"
@@ -29,12 +30,13 @@ func platformKey() string {
 	return k
 }
 
-// updater checks the signed manifest every few hours, downloads a newer build in
+// updater checks the signed manifest periodically, downloads a newer build in
 // the background and installs it once nobody is connected (or right away when
 // the local user asks), then restarts into it.
 type updater struct {
-	a       *host.Agent
-	dataDir string
+	a           *host.Agent
+	dataDir     string
+	controllers atomic.Int32 // local controller windows with an active session
 
 	mu        sync.Mutex
 	state     string // "" | checking | latest | available | downloading | ready | installing | error | unsupported
@@ -64,7 +66,7 @@ func (u *updater) snapshot() map[string]any {
 	return map[string]any{
 		"state": u.state, "current": host.Version, "latest": u.latest, "notes": u.notes, "error": u.errMsg,
 		"progress": u.progress, "lastCheck": u.lastCheck, "auto": !u.a.Cfg.Get().NoAutoUpdate, "platform": platformKey(),
-		"updatedFrom": u.updatedFrom, "updatedAt": u.updatedAt,
+		"updatedFrom": u.updatedFrom, "updatedAt": u.updatedAt, "controllerSessions": u.controllers.Load(),
 	}
 }
 
@@ -129,7 +131,9 @@ func (u *updater) loadUpdated() {
 func (u *updater) run(ctx context.Context) {
 	u.set(u.loadUpdated)
 	cleanupUpdateLeftovers(u.dataDir)
-	t := time.NewTimer(90 * time.Second)
+	t := time.NewTimer(10*time.Second + time.Duration(rand.Int63n(int64(10*time.Second))))
+	defer t.Stop()
+	var failures int
 	for {
 		manual, install := false, false
 		select {
@@ -146,13 +150,30 @@ func (u *updater) run(ctx context.Context) {
 			}
 		}
 		if manual || !u.a.Cfg.Get().NoAutoUpdate {
-			u.cycle(ctx, manual, install)
+			u.cycle(ctx, install)
 		}
-		t.Reset(6*time.Hour + time.Duration(rand.Int63n(int64(time.Hour))))
+		u.mu.Lock()
+		failed := u.state == "error"
+		u.mu.Unlock()
+		if failed {
+			failures++
+		} else {
+			failures = 0
+		}
+		base := nextUpdateInterval(failures)
+		t.Reset(base + time.Duration(rand.Int63n(int64(base/5))))
 	}
 }
 
-func (u *updater) cycle(ctx context.Context, manual, install bool) {
+// Spread steady-state checks across hosts. Transient errors retry much sooner.
+func nextUpdateInterval(failures int) time.Duration {
+	if failures <= 0 {
+		return 12 * time.Minute
+	}
+	return min(4*time.Minute, time.Minute<<min(failures-1, 2))
+}
+
+func (u *updater) cycle(ctx context.Context, install bool) {
 	u.set(func() { u.state, u.errMsg = "checking", "" })
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	m, err := update.Fetch(cctx, u.bases())
@@ -183,22 +204,24 @@ func (u *updater) cycle(ctx context.Context, manual, install bool) {
 	if !u.download(ctx, m, f) {
 		return
 	}
-	// Install when no one is connected for a minute, or now if the user asked.
-	quiet := 0
+	// Delay automatic restarts while this machine is either viewing or hosting.
+	var idleSince time.Time
 	for !install {
-		if len(u.a.Sessions()) == 0 {
-			quiet++
-		} else {
-			quiet = 0
+		if u.a.Cfg.Get().NoAutoUpdate {
+			return
 		}
-		if quiet >= 2 {
+		if len(u.a.Sessions()) != 0 || u.controllers.Load() > 0 {
+			idleSince = time.Time{}
+		} else if idleSince.IsZero() {
+			idleSince = time.Now()
+		} else if time.Since(idleSince) >= 30*time.Second {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case install = <-u.kick:
-		case <-time.After(30 * time.Second):
+		case <-time.After(3 * time.Second):
 		}
 	}
 	u.set(func() { u.state = "installing" })
@@ -210,7 +233,6 @@ func (u *updater) cycle(ctx context.Context, manual, install bool) {
 		log.Printf("update: install failed: %v", err)
 		u.set(func() { u.state, u.errMsg = "error", "安装失败："+err.Error() })
 	}
-	_ = manual
 }
 
 func (u *updater) download(ctx context.Context, m *update.Manifest, f update.File) bool {

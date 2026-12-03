@@ -7,6 +7,7 @@ export interface Device {
   id: string;
   name: string;
   os?: string;
+  version?: string; // host version last seen in an authenticated session
   note?: string;
   fav?: boolean;
   last: number;
@@ -21,7 +22,7 @@ export interface ViewPrefs {
   maxKbps: number; // 0 = auto
   codec: 'auto' | 'H264' | 'H265' | 'AV1';
   cursor: 'local' | 'embed';
-  scale: 'fit' | 'fill' | '1:1';
+  scale: 'fit' | 'cover' | 'stretch' | '1:1';
   audio: boolean;
   clipboard: boolean;
   stats: boolean;
@@ -183,7 +184,11 @@ export function loadPrefs(): ViewPrefs {
     touchKeys: true, touchHaptics: true, touchSpeed: 1, touchLook: 1, forceRelay: false, dockHidden: false,
   };
   try {
-    return { ...d, ...JSON.parse(localStorage.getItem(KEY_PREFS) || '{}') };
+    const saved = JSON.parse(localStorage.getItem(KEY_PREFS) || '{}');
+    const p = { ...d, ...saved };
+    // The old fill preference distorted ultrawide desktops on laptop screens.
+    if (!['fit', 'cover', 'stretch', '1:1'].includes(p.scale)) p.scale = 'fit';
+    return p;
   } catch {
     return d;
   }

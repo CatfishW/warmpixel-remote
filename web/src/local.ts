@@ -43,6 +43,13 @@ export interface LocalState {
   update?: import('./ui/Updates.tsx').HostUpdate;
 }
 
+/** The local updater defers automatic restarts until all controller windows leave. */
+export function holdUpdateDuringSession() {
+  if (!isLocal()) return;
+  const stream = new EventSource('/local/api/update/activity?token=' + encodeURIComponent(token));
+  return () => stream.close();
+}
+
 export function events(onEvent: (e: any) => void): () => void {
   const es = new EventSource('/local/api/events?token=' + encodeURIComponent(token));
   es.onmessage = (m) => {

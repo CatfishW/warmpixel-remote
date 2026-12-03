@@ -15,7 +15,8 @@ scripts/build-runtime.sh
 scripts/build-opus-macos.sh
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 go build -trimpath -ldflags "-s -w -X github.com/CatfishW/warmpixel-remote/internal/host.Version=${VERSION} -X main.defaultServer=${WPR_SERVER:-https://remote.warmpix.com}" -o "$APP/Contents/MacOS/Warmpixel Remote" ./cmd/wpr-agent
-cp branding/remote.icns "$APP/Contents/Resources/AppIcon.icns"
+rm -f "$APP/Contents/Resources/AppIcon.icns"
+cp branding/remote.icns "$APP/Contents/Resources/WarmpixelHeart.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -25,7 +26,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Warmpixel Remote</string>
   <key>CFBundleIdentifier</key><string>com.warmpixel.remote</string>
   <key>CFBundleExecutable</key><string>Warmpixel Remote</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconFile</key><string>WarmpixelHeart.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>

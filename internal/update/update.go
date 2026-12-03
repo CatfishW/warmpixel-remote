@@ -158,7 +158,13 @@ func (m *Manifest) Download(ctx context.Context, f File, dst string, progress fu
 	if !secureurl.Allowed(m.URL(f)) {
 		return errors.New("update requires HTTPS")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", m.URL(f), nil)
+	// A connected mirror can stop sending bytes. Bound the idle time, resetting
+	// on progress so a slow but healthy download can finish.
+	downloadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(45*time.Second, cancel)
+	defer idle.Stop()
+	req, err := http.NewRequestWithContext(downloadCtx, "GET", m.URL(f), nil)
 	if err != nil {
 		return err
 	}
@@ -182,6 +188,7 @@ func (m *Manifest) Download(ctx context.Context, f File, dst string, progress fu
 	for {
 		n, rerr := r.Read(buf)
 		if n > 0 {
+			idle.Reset(45 * time.Second)
 			h.Write(buf[:n])
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				out.Close()

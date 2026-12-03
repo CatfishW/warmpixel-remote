@@ -147,6 +147,23 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 	api("state", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, state()) })
 	upd.onChg = func() { uiBroadcast(host.Event{Type: "update"}) }
 	// 检查更新 / 立即更新 from the settings page.
+	api("update/activity", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Accept") != "text/event-stream" {
+			http.Error(w, "expected event stream", 400)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unavailable", 500)
+			return
+		}
+		upd.controllers.Add(1)
+		defer upd.controllers.Add(-1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, ": session active\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	})
 	api("update/check", func(w http.ResponseWriter, r *http.Request) {
 		upd.Check(false)
 		writeJSON(w, upd.snapshot())

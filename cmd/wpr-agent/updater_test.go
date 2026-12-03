@@ -83,3 +83,11 @@ func TestProbeNew(t *testing.T) {
 		t.Fatalf("flaky: %v", err)
 	}
 }
+
+func TestUpdateCadence(t *testing.T) {
+	for failures, want := range map[int]time.Duration{0: 12 * time.Minute, 1: time.Minute, 2: 2 * time.Minute, 4: 4 * time.Minute, 50: 4 * time.Minute} {
+		if got := nextUpdateInterval(failures); got != want {
+			t.Errorf("%d failed checks: got %v, want %v", failures, got, want)
+		}
+	}
+}

@@ -263,6 +263,7 @@ export function Home(p: Props) {
                     <div class="grow">
                       <div class="ellipsis tile-name">{d.note || d.name || '未命名设备'}</div>
                       <div class="small mono dim">{fmtId(d.id)}</div>
+                      {d.version && <div class="small dim">上次连接 v{d.version}</div>}
                       <div class="small row" style={{ gap: 8, marginTop: 6 }}>
                         <span class={`lamp ${isOn(d.id) ? 'on pulse' : 'off'}`} />
                         <span class="dim">{isOn(d.id) ? '在线' : '离线'}</span>

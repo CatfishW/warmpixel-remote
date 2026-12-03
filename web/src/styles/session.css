@@ -45,8 +45,39 @@
   flex: none;
 }
 .pop-wrap {
+  --panel-top: calc(max(10px, var(--safe-t)) + 60px);
+  position: fixed;
+  top: var(--panel-top);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(520px, calc(100% - max(16px, var(--safe-l)) - max(16px, var(--safe-r))));
+  max-height: calc(100vh - var(--panel-top) - max(12px, var(--safe-b)));
+  max-height: calc(100dvh - var(--panel-top) - max(12px, var(--safe-b)));
+  display: flex;
+  z-index: 40;
   animation: unfold var(--t-3) steps(5, end) backwards;
 }
+.panel-files, .panel-term { width: min(900px, 96vw); }
+.panel-display { width: min(460px, calc(100% - max(10px, var(--safe-l)) - max(10px, var(--safe-r)))); }
+.display-panel { width: 100%; min-width: 0; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; overflow: auto; overscroll-behavior: contain; }
+.display-panel > * { flex: 0 0 auto; }
+.display-heading, .display-options, .display-actions, .display-brightness { display: flex; align-items: center; gap: 10px; }
+.display-heading { justify-content: space-between; }
+.display-heading h3, .display-options .check { margin: 0; }
+.display-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.display-field { min-width: 0; display: grid; gap: 4px; align-content: start; font-size: 14px; color: var(--cream-2); }
+.display-field select { width: 100%; min-width: 0; height: 36px; padding: 4px 6px; color-scheme: dark; }
+.display-field .fps-picker { gap: 5px; }
+.display-field b { color: var(--cream); font-weight: normal; white-space: nowrap; }
+.display-sliders .display-field > span, .display-brightness { min-height: 24px; }
+.display-brightness { justify-content: space-between; gap: 4px; }
+.display-reset { display: grid; place-items: center; width: 27px; height: 24px; border: 0; background: var(--night-3); color: var(--cream); }
+.display-options { flex-wrap: wrap; gap: 6px 18px; }
+.display-foot { display: grid; gap: 8px; border-top: 2px solid var(--night-3); padding-top: 8px; }
+.display-readout { display: flex; flex-wrap: wrap; column-gap: 10px; font-size: 12px; color: var(--cream-2); font-variant-numeric: tabular-nums; }
+.display-actions { flex-wrap: wrap; }
+@media (max-width: 360px) { .display-columns { grid-template-columns: minmax(0, 1fr); gap: 8px; } }
+@media (pointer: coarse) { .display-field select, .display-heading button { min-height: 42px; } .display-reset { width: 32px; } }
 .pop-wrap.fold {
   animation: fold 120ms steps(3, end) forwards;
   pointer-events: none;

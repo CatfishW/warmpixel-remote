@@ -14,68 +14,66 @@ const Panel = ({ title, children, wide }: { title: string; children: any; wide?:
 );
 
 // ------------------------------------------------------------------ display / quality
-export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect }: { onReselect: () => void; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void }) {
-  const v = s.vstate || {};
+export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, video }: { video: RefObject<HTMLVideoElement>; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void; onReselect: () => void; onClose: () => void }) {
+  const v = s.vstate;
   const displays: any[] = hello?.displays || [];
+  const { res, fps, kbps, codec } = s.stats;
+  const frame = video.current;
+  const received = frame && frame.readyState >= 2 && frame.videoWidth ? `${frame.videoWidth}×${frame.videoHeight}` : res;
   return (
-    <Panel title="画面">
-      {displays.length > 1 && (
-        <div class="field">
-          <label>显示器</label>
-          <div class="row wrap">
-            {displays.map((d, i) => (
-              <button class={`btn ${v.display === d.id ? 'active' : ''}`} onClick={() => s.setVideo({ display: d.id })}>
-                <Icon name="monitor" size="sm" /> {i + 1}. {d.name}
-              </button>
-            ))}
+    <section class="pop scroll display-panel" aria-label="画面与画质">
+      <header class="display-heading">
+        <h3>画面与画质</h3>
+        <button type="button" class="btn ghost sm icon-only" aria-label="关闭画面面板" onClick={onClose}><Icon name="close" size="sm" /></button>
+      </header>
+      {displays.length > 1 && <label class="display-field">显示器
+        <select class="input" value={v?.display} onChange={e => s.setVideo({ display: Number(e.currentTarget.value) })}>
+          {displays.map((d, i) => <option key={d.id} value={d.id}>{i + 1}. {d.name}</option>)}
+        </select>
+      </label>}
+      <div class="display-columns">
+        <label class="display-field">画质
+          <select class="input" value={prefs.quality} onChange={e => setPrefs({ quality: e.currentTarget.value as ViewPrefs['quality'] })}>
+            {(Object.keys(QUALITY) as ViewPrefs['quality'][]).map(q => <option key={q} value={q}>{QUALITY[q].label}</option>)}
+          </select>
+        </label>
+        <label class="display-field">显示方式
+          <select class="input" value={prefs.scale} onChange={e => setPrefs({ scale: e.currentTarget.value as ViewPrefs['scale'] })}>
+            <option value="fit">适应窗口</option><option value="cover">等比铺满（裁边）</option>
+            <option value="1:1">原始像素</option><option value="stretch">拉伸（改变比例）</option>
+          </select>
+        </label>
+      </div>
+      <div class="display-field">帧率上限
+        <FpsPicker value={prefs.fps} onChange={fps => setPrefs({ fps })} />
+        {prefs.quality === 'text' && <span class="small dim">文字优先最高 30 FPS</span>}
+      </div>
+      <div class="display-columns display-sliders">
+        <label class="display-field" for="remote-bitrate"><span>码率上限 <b>{prefs.maxKbps ? prefs.maxKbps / 1000 + ' Mbps' : '自动'}</b></span>
+          <input id="remote-bitrate" type="range" min={0} max={200} step={2} value={prefs.maxKbps / 1000} style={{ '--v': prefs.maxKbps / 200000 }}
+            onInput={e => setPrefs({ maxKbps: Number(e.currentTarget.value) * 1000 })} />
+        </label>
+        <div class="display-field"><div class="display-brightness"><label for="remote-luminance">观看亮度 <b>{prefs.brightness}%</b></label>
+          {prefs.brightness !== 100 && <button type="button" class="display-reset" aria-label="恢复默认亮度" title="恢复默认亮度" onClick={() => setPrefs({ brightness: 100 })}><Icon name="refresh" size="sm" /></button>}
           </div>
-        </div>
-      )}
-      <div class="field">
-        <label>画质</label>
-        <div class="row wrap">
-          {(Object.keys(QUALITY) as ViewPrefs['quality'][]).map((q) => (
-            <button class={`btn ${prefs.quality === q ? 'active' : ''}`} onClick={() => setPrefs({ quality: q })}>
-              {QUALITY[q].label}
-            </button>
-          ))}
+          <input id="remote-luminance" type="range" min={50} max={120} step={5} value={prefs.brightness} style={{ '--v': (prefs.brightness - 50) / 70 }}
+            onInput={e => setPrefs({ brightness: Number(e.currentTarget.value) })} />
         </div>
       </div>
-      {prefs.quality === 'text' && <div class="small dim">保留源画面细节，最高 30 FPS。小字可配合「原始像素」查看。</div>}
-      <div class="field">
-        <label>帧率</label>
-        <FpsPicker value={prefs.fps} onChange={(fps) => setPrefs({ fps })} />
+      <div class="display-options">
+        {!s.viewOnly && <Check label="本地绘制鼠标" checked={prefs.cursor === 'local'} onChange={on => setPrefs({ cursor: on ? 'local' : 'embed' })} />}
+        <Check label="远程声音" checked={prefs.audio} onChange={on => setPrefs({ audio: on })} />
       </div>
-      <div class="field">
-        <label>码率上限：{prefs.maxKbps ? (prefs.maxKbps / 1000).toFixed(0) + ' Mbps' : '自动'}</label>
-        <input type="range" min={0} max={200} step={2} value={prefs.maxKbps / 1000} style={{ '--v': prefs.maxKbps / 2000 } as any} onInput={(e) => setPrefs({ maxKbps: +(e.target as HTMLInputElement).value * 1000 })} />
-      </div>
-      <div class="field">
-        <label>显示方式</label>
-        <div class="row wrap">
-          {(['fit', 'fill', '1:1'] as const).map((m) => (
-            <button class={`btn ${prefs.scale === m ? 'active' : ''}`} onClick={() => setPrefs({ scale: m })}>
-              {{ fit: '适应窗口', fill: '拉伸铺满', '1:1': '原始像素' }[m]}
-            </button>
-          ))}
+      <footer class="display-foot">
+        <div class="display-readout">
+          <span>{received ? `实收 ${received}` : '等待首帧'}{received && fps != null && kbps != null && ` · ${fps} FPS · ${(kbps / 1000).toFixed(1)} Mbps`}</span>
+          {v?.fps > 0 && <span>编码目标 {v.fps} FPS{v.codec || codec ? ` · ${v.codec || codec}` : ''}</span>}
+          {s.hstats.colorMode && <span>{s.hstats.colorMode === 'hdr-sdr' ? 'HDR → SDR · GPU 色调映射' : s.hstats.colorMode === 'system-sdr' ? 'HDR 显示器 · 系统 SDR 采集' : 'SDR · BT.709'}</span>}
         </div>
-      </div>
-      <div class="field">
-        <label for="remote-luminance">观看亮度 · {prefs.brightness}%</label>
-        <input id="remote-luminance" type="range" min={50} max={120} step={5} value={prefs.brightness}
-          onInput={e => setPrefs({ brightness: Number(e.currentTarget.value) })} />
-      </div>
-      <div class="row wrap"><button class="btn sm" onClick={() => s.refreshPicture()}>刷新画面</button>
-        <button class="btn sm" title="断开当前会话并重新探测可用线路" onClick={onReselect}>重新选线连接</button>
-        {prefs.brightness !== 100 && <button class="btn sm" onClick={() => setPrefs({ brightness: 100 })}>恢复默认亮度</button>}
-      </div>
-      {!s.viewOnly && <Check label="本地绘制鼠标（更跟手）" checked={prefs.cursor === 'local'} onChange={(on) => setPrefs({ cursor: on ? 'local' : 'embed' })} />}
-      <Check label="远程声音" checked={prefs.audio} onChange={(on) => setPrefs({ audio: on })} />
-      <div class="small dim">
-        当前：{v.w}×{v.h} @ {v.fps}fps · {v.codec} · {(v.kbps / 1000).toFixed(1)} Mbps
-        {s.hstats.colorMode && <div>{s.hstats.colorMode === 'hdr-sdr' ? 'HDR → SDR · GPU 色调映射' : s.hstats.colorMode === 'system-sdr' ? 'HDR 显示器 · 系统 SDR 采集' : 'SDR · BT.709'}</div>}
-      </div>
-    </Panel>
+        <div class="display-actions"><button type="button" class="btn sm" onClick={() => s.refreshPicture()}>刷新画面</button>
+          <button type="button" class="btn sm" title="断开当前会话并重新探测可用线路" onClick={onReselect}>重新选线连接</button></div>
+      </footer>
+    </section>
   );
 }
 
