@@ -66,6 +66,7 @@ uint64_t wpr_video_change_seq(int64_t s); // genuine source changes; excludes ca
 void wpr_video_refresh(int64_t s); // re-encode the cached picture using its existing references
 void wpr_video_keyframe(int64_t s);             // next frame is an IDR
 void wpr_video_bitrate(int64_t s, int32_t kbps); // live bitrate change
+void wpr_video_fps(int64_t s, int32_t fps);      // live frame-rate change without restarting capture
 void wpr_video_stop(int64_t s);
 
 int64_t wpr_audio_start(uintptr_t h, char *err, int errlen);

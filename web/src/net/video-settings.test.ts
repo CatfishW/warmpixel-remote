@@ -27,3 +27,12 @@ test('text preset requests source pixels and respects a lower manual frame limit
   assert.deepEqual(videoRequest(prefs,144,800,450,2,false,true),{w:0,h:0,fps:30,detail:true,maxKbps:3000,cursor:'embed'});
   assert.equal(videoRequest({...prefs,fps:15},144,800,450,2,false,false).fps,15);
 });
+
+test('touch auto quality bounds mobile resolution to avoid 3K IDR bursts on 4G', async () => {
+  const {videoRequest} = await import('./video-settings.ts');
+  const auto = {quality:'auto',fps:60,maxKbps:0,cursor:'local'} as import('../store.ts').ViewPrefs;
+  const req = videoRequest(auto, 60, 430, 932, 3, true, false);
+  assert.ok(req.w <= 2048 && req.h <= 2048, `expected <=2048, got ${req.w}x${req.h}`);
+  const uhd = videoRequest({...auto, quality:'uhd'}, 60, 430, 932, 3, true, false);
+  assert.equal(uhd.w, 3840);
+});

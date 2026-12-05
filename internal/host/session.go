@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/dtls/v3"
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/cc"
 	"github.com/pion/interceptor/pkg/gcc"
@@ -106,12 +107,17 @@ type Session struct {
 	encoderFrames    atomic.Uint64
 	remoteSet        bool
 	pendICE          []webrtc.ICECandidateInit
+	codecFallbackErr string
 
 	connected atomic.Bool
 	// congestion signals: measured send rate (statsLoop) and receiver-reported loss
 	sentKbps     atomic.Int64
 	lastSentFPS  atomic.Int64
 	pathRTT      atomic.Int64
+	minRTT       atomic.Int64
+	minRTTAt     atomic.Int64
+	queueDelay   atomic.Int64
+	lanPath      atomic.Bool
 	slowPath     atomic.Bool
 	slowSince    atomic.Int64
 	lossPermille atomic.Int64
@@ -234,7 +240,11 @@ func (s *Session) initialVideo() videoState {
 	if s.caps.View {
 		cursor = "embed"
 	}
-	return videoState{Detail: s.caps.Detail, Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, 4000), Cursor: cursor}
+	initKbps := 10000
+	if s.caps.Touch {
+		initKbps = 6000
+	}
+	return videoState{Detail: s.caps.Detail, Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(max, initKbps), Cursor: cursor}
 }
 
 func (s *Session) buildAPI() error {
@@ -249,11 +259,21 @@ func (s *Session) buildAPI() error {
 		vc = append(vc, webrtc.RTPCodecParameters{PayloadType: 45, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeAV1, ClockRate: 90000,
 			SDPFmtpLine: "level-idx=5;profile=0;tier=0", RTCPFeedback: fb}})
 	default:
+		// Offer High (640034, Chrome/Safari/iOS/Android), Constrained High (640c34),
+		// Main (4d0034), Constrained Baseline (42e01f), and Baseline (42001f) so
+		// Chrome/Android negotiate High instead of falling back to Baseline while
+		// the encoder emits High+CABAC.
 		vc = append(vc,
 			webrtc.RTPCodecParameters{PayloadType: 102, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034", RTCPFeedback: fb}},
+			webrtc.RTPCodecParameters{PayloadType: 104, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
 				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c34", RTCPFeedback: fb}},
 			webrtc.RTPCodecParameters{PayloadType: 106, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
-				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: fb}})
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0034", RTCPFeedback: fb}},
+			webrtc.RTPCodecParameters{PayloadType: 108, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: fb}},
+			webrtc.RTPCodecParameters{PayloadType: 110, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", RTCPFeedback: fb}})
 	}
 	for _, c := range vc {
 		if err := m.RegisterCodec(c, webrtc.RTPCodecTypeVideo); err != nil {
@@ -307,11 +327,13 @@ func (s *Session) buildAPI() error {
 	se.SetICETimeouts(6*time.Second, 20*time.Second, 1*time.Second)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6, webrtc.NetworkTypeTCP4})
 
-	// pion waits 0.5 s (srflx) / 2 s (relay) before accepting non-host pairs; direct
-	// paths answer within an RTT, so these shorter windows still prefer P2P.
-	se.SetSrflxAcceptanceMinWait(150 * time.Millisecond)
-	se.SetPrflxAcceptanceMinWait(150 * time.Millisecond)
-	se.SetRelayAcceptanceMinWait(400 * time.Millisecond)
+	// Tight ICE acceptance + fast DTLS retransmit cut connect time on both P2P and 4G/WAN.
+	se.SetSrflxAcceptanceMinWait(80 * time.Millisecond)
+	se.SetPrflxAcceptanceMinWait(80 * time.Millisecond)
+	se.SetRelayAcceptanceMinWait(220 * time.Millisecond)
+	se.SetDTLSRetransmissionInterval(120 * time.Millisecond)
+	se.SetSRTPProtectionProfiles(dtls.SRTP_AEAD_AES_128_GCM, dtls.SRTP_AES128_CM_HMAC_SHA1_80)
+	se.EnableSCTPZeroChecksum(true)
 	se.SetSCTPMaxReceiveBufferSize(4 << 20)
 	s.api = webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
 	return nil
@@ -348,13 +370,10 @@ func (s *Session) start() error {
 		e.OnTargetBitrateChange(s.onBWE)
 	}
 
-	fmtp := ""
-	if s.mime == webrtc.MimeTypeH264 {
-		fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c34"
-	}
 	tunnel := s.noMedia()
 	if !tunnel {
-		s.vtrack, err = webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: s.mime, ClockRate: 90000, SDPFmtpLine: fmtp}, "video", "wpr")
+		// Leave SDPFmtpLine empty so Pion binds to whichever profile the peer negotiated.
+		s.vtrack, err = webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: s.mime, ClockRate: 90000}, "video", "wpr")
 		if err != nil {
 			return err
 		}
@@ -426,9 +445,13 @@ func (s *Session) start() error {
 					if ps, ok := ice.GetSelectedCandidatePairStats(); ok {
 						pair, _ := ice.GetSelectedCandidatePair()
 						relayed := pair != nil && (pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay)
+						lan := pair != nil && pair.Local.Typ == webrtc.ICECandidateTypeHost && pair.Remote.Typ == webrtc.ICECandidateTypeHost
+						s.lanPath.Store(lan)
 						s.observePath(int(ps.CurrentRoundTripTime*1000), relayed)
 					}
 				}
+				// Request an immediate fresh IDR synchronized with the encoder's current DPB
+				// (replaying a pre-connect warmup IDR breaks the P-frame reference chain).
 				s.requestKeyframe(true)
 			}
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
@@ -455,6 +478,13 @@ func (s *Session) start() error {
 		}
 		if err := s.startVideo(); err != nil {
 			log.Printf("session %s: %v", s.id[:8], err)
+			if s.codec != native.CodecH264 {
+				s.mu.Lock()
+				s.codecFallbackErr = err.Error()
+				s.mu.Unlock()
+				s.sendCtl(map[string]any{"t": "codec-fallback", "from": strings.TrimPrefix(s.mime, "video/"), "to": "H264", "reason": err.Error()})
+				return
+			}
 			s.captureDied(nil, err.Error())
 		}
 	}()
@@ -685,14 +715,29 @@ func (s *Session) observePath(rtt int, relayed bool) {
 	if rtt <= 0 || rtt > 5000 {
 		return
 	}
+	now := time.Now().UnixNano()
 	s.pathRTT.Store(int64(rtt))
+	if relayed {
+		s.lanPath.Store(false)
+	}
+	// Track a 30-second sliding min-RTT baseline to distinguish real queue buildup from flat-RTT random loss.
+	minR := s.minRTT.Load()
+	minAt := s.minRTTAt.Load()
+	if minR <= 0 || int64(rtt) <= minR || now-minAt > int64(30*time.Second) {
+		minR = int64(rtt)
+		s.minRTT.Store(minR)
+		s.minRTTAt.Store(now)
+	}
+	qd := max(int64(0), int64(rtt)-minR)
+	s.queueDelay.Store(qd)
+
 	slow := rtt >= 240 || (relayed && rtt >= 140)
 	if s.slowPath.Swap(slow) == slow || !slow {
 		return
 	}
-	s.slowSince.Store(time.Now().UnixNano())
+	s.slowSince.Store(now)
 	s.mu.Lock()
-	s.vs.Kbps = min(s.vs.Kbps, 2000)
+	s.vs.Kbps = min(s.vs.Kbps, 3000)
 	v, kbps := s.video, s.vs.Kbps
 	s.mu.Unlock()
 	if v != nil {
@@ -704,18 +749,33 @@ func (s *Session) onBWE(bps int) {
 	s.mu.Lock()
 	target := bps / 1000 * 95 / 100
 	if s.slowPath.Load() && time.Since(time.Unix(0, s.slowSince.Load())) < 3*time.Second {
-		target = min(target, 2000)
+		target = min(target, 3000)
+	}
+	loss := s.recentLoss()
+	qd := s.queueDelay.Load()
+	rtt := s.pathRTT.Load()
+	// True LAN with negligible RTT and loss: ramp aggressively up toward MaxKbps.
+	if s.lanPath.Load() && rtt > 0 && rtt <= 15 && loss < 5 && target < s.vs.MaxKbps && s.sentKbps.Load() > 0 {
+		target = max(target, min(s.vs.MaxKbps, s.vs.Kbps*135/100))
 	}
 	if target > s.vs.MaxKbps {
 		target = s.vs.MaxKbps
 	}
-	loss := s.recentLoss()
 	if target < s.vs.Kbps && loss < 20 && (!s.slowPath.Load() || s.lastSentFPS.Load() < 4) && s.sentKbps.Load()*10 < int64(s.vs.Kbps)*6 {
 		// Application-limited: a quiet desktop sends far below the target, and GCC
 		// then caps its estimate near what it saw. That is not congestion — keep
 		// the current bitrate so the next burst of motion is not starved.
 		s.mu.Unlock()
 		return
+	}
+	// Random wireless loss guard (Wi-Fi/4G): if queuing delay is flat (<18 ms) and
+	// packet loss is mild (<5.5%), hold at least 85% of bitrate instead of cliff-dropping.
+	if target < s.vs.Kbps && qd < 18 && loss > 0 && loss < 55 {
+		target = max(target, s.vs.Kbps*85/100)
+	}
+	// Real congestion pressure (bufferbloat >= 35 ms): trim early before tail drops hit.
+	if qd >= 35 && s.sentKbps.Load()*10 >= int64(s.vs.Kbps)*5 {
+		target = min(target, s.vs.Kbps*85/100)
 	}
 	floor := 1200
 	if loss > 100 { // >10% real loss: allow going lower
@@ -790,17 +850,42 @@ func (s *Session) sendFrame(f *encodedFrame, pacer *videoPacer) {
 	s.mu.Lock()
 	pd, ac, kbps := s.pdID, s.actID, s.vs.Kbps
 	s.mu.Unlock()
-	paced := s.slowPath.Load()
-	if paced && s.bwe != nil {
-		if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > 0 {
-			kbps = min(kbps, estimate)
+	slow := s.slowPath.Load() || s.queueDelay.Load() >= 25
+	// Small interactive delta frames (<=8 packets) go straight to the wire with 0 ms pacing delay.
+	// Large frames (keyframes / scene cuts) always pace smoothly to prevent Wi-Fi/4G/relay tail drops.
+	nPkts := len(payloads)
+	paceKbps := 0
+	burstPkts := 8
+	group := paceGroup
+	if slow {
+		if s.bwe != nil {
+			if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > 0 {
+				kbps = min(kbps, estimate)
+			}
 		}
+		if nPkts > 3 {
+			paceKbps = max(600, kbps*120/100)
+			burstPkts = 4
+		}
+	} else if nPkts > 8 && !s.lanPath.Load() {
+		base := kbps
+		if s.bwe != nil {
+			if estimate := s.bwe.GetTargetBitrate() / 1000; estimate > base {
+				base = estimate
+			}
+		}
+		paceKbps = max(4000, base*220/100)
+		burstPkts = 8
+		group = 4
 	}
 	for i, p := range payloads {
-		if paced && i%paceGroup == 0 && !pacer.wait(s.done, max(500, kbps), payloads[i:min(i+paceGroup, len(payloads))]) {
+		if !f.key && i > 0 && i%group == 0 && s.frameQueue.hasPendingKey() {
+			return // newer keyframe is queued: stop pacing the stale delta frame immediately
+		}
+		if paceKbps > 0 && i%group == 0 && !pacer.wait(s.done, paceKbps, burstPkts, payloads[i:min(i+group, nPkts)]) {
 			return
 		}
-		pkt := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: i == len(payloads)-1, SequenceNumber: s.seq, Timestamp: ts}, Payload: p}
+		pkt := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: i == nPkts-1, SequenceNumber: s.seq, Timestamp: ts}, Payload: p}
 		s.seq++
 		if pd != 0 {
 			pkt.Header.SetExtension(pd, []byte{0, 0, 0}) // min = max = 0: render immediately
@@ -897,9 +982,15 @@ func (s *Session) startCursor() {
 }
 
 func (s *Session) cursorPosLoop() {
-	t := time.NewTicker(8 * time.Millisecond)
+	// Adaptive polling: 4 ms (250 Hz) while cursor is moving for ultra-crisp tracking,
+	// relaxing to 16 ms (60 Hz) when stationary to save host CPU.
+	fast := 4 * time.Millisecond
+	idle := 16 * time.Millisecond
+	curInterval := idle
+	t := time.NewTicker(curInterval)
 	defer t.Stop()
 	var lx, ly, lv int = -1, -1, -1
+	var lastMove time.Time
 	for {
 		select {
 		case <-s.done:
@@ -919,9 +1010,18 @@ func (s *Session) cursorPosLoop() {
 			v |= 2
 		}
 		if x == lx && y == ly && v == lv {
+			if curInterval == fast && time.Since(lastMove) > 150*time.Millisecond {
+				curInterval = idle
+				t.Reset(curInterval)
+			}
 			continue
 		}
 		lx, ly, lv = x, y, v
+		lastMove = time.Now()
+		if curInterval != fast {
+			curInterval = fast
+			t.Reset(curInterval)
+		}
 		nx := clampU16(float64(x-d.X) / float64(max(1, d.W)))
 		ny := clampU16(float64(y-d.Y) / float64(max(1, d.H)))
 		var b [6]byte
@@ -995,8 +1095,12 @@ func (s *Session) onCtlOpen() {
 	}
 	s.mu.Lock()
 	displays := append([]native.Display(nil), s.displays...)
+	fallbackErr := s.codecFallbackErr
 	s.mu.Unlock()
 	s.sendCtl(map[string]any{"t": "hello", "host": host, "displays": displays, "caps": caps, "auth": strings.SplitN(s.kind, ":", 2)[0]})
+	if fallbackErr != "" {
+		s.sendCtl(map[string]any{"t": "codec-fallback", "from": strings.TrimPrefix(s.mime, "video/"), "to": "H264", "reason": fallbackErr})
+	}
 	if s.noMedia() {
 		return
 	}
@@ -1157,7 +1261,9 @@ func (s *Session) applyVideo(req videoState) {
 		cursor = "local"
 	}
 	next := videoState{Detail: req.Detail, Display: d.ID, W: w, H: h, FPS: fps, MaxKbps: max, Kbps: min(cur.Kbps, max), Cursor: cursor, Codec: cur.Codec}
-	restart := next.Display != cur.Display || next.W != cur.W || next.H != cur.H || next.FPS != cur.FPS || next.Cursor != cur.Cursor
+	// FPS changes update live without restarting capture or emitting an IDR freeze.
+	restart := next.Display != cur.Display || next.W != cur.W || next.H != cur.H || next.Cursor != cur.Cursor
+	fpsChanged := next.FPS != cur.FPS
 	if req.Kbps > 0 { // fixed bitrate requested
 		next.Kbps = min(req.Kbps, max)
 	}
@@ -1177,6 +1283,9 @@ func (s *Session) applyVideo(req videoState) {
 		return
 	}
 	if v != nil {
+		if fpsChanged {
+			v.SetFPS(next.FPS)
+		}
 		v.SetBitrate(next.Kbps)
 	}
 	s.sendVState()

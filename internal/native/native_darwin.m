@@ -163,6 +163,7 @@ typedef struct {
 @property(nonatomic) uintptr_t handle;
 @property(nonatomic) wpr_video_cfg cfg;
 @property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) SCStreamConfiguration *streamConfig;
 @property(nonatomic, strong) SCDisplay *display;
 @property(nonatomic) VTCompressionSessionRef session;
 @property(nonatomic, strong) dispatch_queue_t queue;
@@ -217,8 +218,9 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	if (self.hevc) {
 		VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
 	} else {
-		if (VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) != noErr)
-			VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
+		// Prefer standard High profile (6400xx) matching Chrome/Safari/iOS/Android SDP negotiation.
+		if (VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr)
+			VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel);
 		VTSessionSetProperty(s, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
 	}
 	int fps = self.cfg.fps > 0 ? self.cfg.fps : 60;
@@ -242,15 +244,27 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	if (!self.session || kbps <= 0) return;
 	int64_t bps = (int64_t)kbps * 1000;
 	VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bps));
-	// Allow short bursts (1.5x over 1 s) but cap them so a scene change cannot flood the link.
-	NSArray *limits = @[ @(bps * 3 / 16), @(1) ];
+	// Allow 1.5x burst over a tight 0.5 s window to prevent multi-frame spikes on Wi-Fi / 4G.
+	NSArray *limits = @[ @(bps * 3 / 32), @(0.5) ];
 	VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+}
+
+- (void)applyFPS:(int)fps {
+	if (fps < 1) fps = 1;
+	if (fps > 240) fps = 240;
+	if (self.session) {
+		VTSessionSetProperty(self.session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
+	}
+	if (self.stream && self.streamConfig && !self.stopped) {
+		self.streamConfig.minimumFrameInterval = CMTimeMake(1, fps + 2);
+		[self.stream updateConfiguration:self.streamConfig completionHandler:nil];
+	}
 }
 
 - (void)requestKeyframe {
 	atomic_store(&_wantKey, 1);
-	// If the screen is static no new frame may arrive; re-encode the last one.
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), self.queue, ^{
+	// If the screen is static no new frame may arrive; re-encode the last one promptly (8 ms).
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), self.queue, ^{
 		if (self.stopped || !atomic_load(&self->_wantKey) || !self.last) return;
 		[self encode:self.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock())];
 	});
@@ -259,13 +273,13 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 - (void)encode:(CVPixelBufferRef)pb captureUs:(int64_t)cap pts:(CMTime)pts {
 	if (!self.session || self.stopped) return;
     BOOL ready=wprVideoReady(self.handle)!=0;
-    if (_inFlight >= 2 || !ready) {
+    if (_inFlight >= 1 || !ready) {
         _pending = YES;
         _pendingPTS = pts;
         _pendingCapture = cap;
         if (!ready && !_retryScheduled) {
             _retryScheduled=YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_MSEC),self.queue,^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_MSEC),self.queue,^{
                 self->_retryScheduled=NO;
                 if(!self.stopped && self->_pending && self.last)
                     [self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS];
@@ -484,18 +498,20 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		sc.width = w;
 		sc.height = hh;
 		int fps = cfg->fps > 0 ? cfg->fps : 60;
-		sc.minimumFrameInterval = CMTimeMake(1, fps);
+		// Slight headroom (+2 Hz) avoids DisplayLink beat-frequency frame drops at 60/120 Hz.
+		sc.minimumFrameInterval = CMTimeMake(1, fps + 2);
 		sc.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 		sc.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
         sc.colorSpaceName = kCGColorSpaceITUR_709;
         if (@available(macOS 15.0, *)) sc.captureDynamicRange = SCCaptureDynamicRangeSDR;
 		sc.showsCursor = cfg->show_cursor ? YES : NO;
-		sc.queueDepth = 3;
+		sc.queueDepth = 2;
 		sc.scalesToFit = YES;
 		if (@available(macOS 14.0, *)) {
 			sc.preservesAspectRatio = YES;
 			sc.captureResolution = SCCaptureResolutionBest;
 		}
+		v.streamConfig = sc;
 		v.stream = [[SCStream alloc] initWithFilter:make_filter(content, display) configuration:sc delegate:v];
 		NSError *addErr = nil;
 		if (![v.stream addStreamOutput:v type:SCStreamOutputTypeScreen sampleHandlerQueue:v.queue error:&addErr]) {
@@ -560,6 +576,14 @@ void wpr_video_bitrate(int64_t s, int32_t kbps) {
 	if (!v) return;
 	dispatch_async(v.queue, ^{
 		[v applyBitrate:kbps];
+	});
+}
+
+void wpr_video_fps(int64_t s, int32_t fps) {
+	WPRVideo *v = video_obj(s);
+	if (!v || fps <= 0) return;
+	dispatch_async(v.queue, ^{
+		[v applyFPS:fps];
 	});
 }
 
@@ -687,7 +711,7 @@ int64_t wpr_audio_start(uintptr_t h, char *err, int errlen) {
 		sc.width = 2;
 		sc.height = 2;
 		sc.minimumFrameInterval = CMTimeMake(1, 1);
-		sc.queueDepth = 3;
+		sc.queueDepth = 1;
 		a.stream = [[SCStream alloc] initWithFilter:[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]]
 		                              configuration:sc
 		                                   delegate:a];

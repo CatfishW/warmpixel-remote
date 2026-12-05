@@ -74,8 +74,9 @@ export function ConnectOverlay({ cx, onCancel, onRetry, onClose, onDone }: Props
     if (!done) return;
     sfx('ok');
     setPhase('burst');
-    const a = setTimeout(() => setPhase('wipe'), ms(560));
-    const b = setTimeout(onDone, ms(560 + 540));
+    // Snappy post-connect reveal (320 ms total instead of 1100 ms) so the live desktop appears immediately.
+    const a = setTimeout(() => setPhase('wipe'), ms(140));
+    const b = setTimeout(onDone, ms(320));
     return () => (clearTimeout(a), clearTimeout(b));
   }, [done]);
 

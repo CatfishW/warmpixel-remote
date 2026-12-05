@@ -87,7 +87,8 @@ static void rate_apply(AVCodecContext *c, int kbps, int fps) {
 	// intervals of link time, so the network queue stays short. Keyframes start a little
 	// soft and sharpen over the next P-frames.
 	int ms = env_int("WPR_VBV_MS", 0);
-	int64_t vbv = ms > 0 ? bps * ms / 1000 : bps * 3 / (fps > 0 ? fps : 60);
+	int64_t vbv = ms > 0 ? bps * ms / 1000 : bps * 2 / (fps > 0 ? fps : 60);
+	if (vbv < 32768) vbv = 32768;
 	if (vbv > INT_MAX) vbv = INT_MAX;
 	c->bit_rate = bps;
 	c->rc_max_rate = bps;
@@ -181,6 +182,7 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 		opt(c, "forced-idr", "1");
 		opt(c, "no-scenecut", "1");
 		opt(c, "rc-lookahead", "0");
+		opt(c, "refs", "1");
 		if (codec != WPR_CODEC_AV1) opt(c, "b_ref_mode", "disabled");
 		if (variant == 0) opt(c, "multipass", "disabled");
 		e->dyn_rate = 1; // NvEncReconfigureEncoder on bit_rate change
@@ -207,7 +209,7 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 		opt(c, "preset", x264_preset(w, h, fps));
 		opt(c, "tune", "zerolatency"); // no lookahead, no B-frames, sliced threads, no VFR delay
 		opt(c, "forced-idr", "1");
-		opt(c, "x264-params", "scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0");
+		opt(c, "x264-params", "scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:sliced-threads=1");
 		c->thread_count = sw_threads();
 		c->thread_type = FF_THREAD_SLICE;
 		e->dyn_rate = 1; // x264_encoder_reconfig on bit_rate / vbv change
@@ -334,6 +336,7 @@ typedef struct vsess {
     atomic_int want_refresh;
     atomic_uint_fast64_t changes;
 	atomic_int new_kbps;
+	atomic_int new_fps;
 	// X
 	Display *dpy;
 	int scr;
@@ -997,6 +1000,16 @@ static void *video_thread(void *arg) {
 		s->kick = 0;
 		pthread_mutex_unlock(&s->mu);
 		if (stop) break;
+		int nfps = atomic_exchange(&s->new_fps, 0);
+		if (nfps > 0 && nfps != s->fps) {
+			s->fps = nfps;
+			period = 1000000 / s->fps;
+			s->enc.fps = s->fps;
+			if (s->enc.ctx && s->enc.dyn_rate) {
+				s->enc.ctx->framerate = (AVRational){s->fps, 1};
+				rate_apply(s->enc.ctx, s->enc.kbps, s->fps);
+			}
+		}
 		int64_t now = wpr_now_us();
 		int tick = now >= next;
 		if (tick) {
@@ -1261,6 +1274,21 @@ void wpr_video_bitrate(int64_t id, int32_t kbps) {
 	pthread_mutex_lock(&g_vmu);
 	vsess *s = vfind(id);
 	if (s) atomic_store(&s->new_kbps, kbps); // applied by the capture thread before the next frame
+	pthread_mutex_unlock(&g_vmu);
+}
+
+void wpr_video_fps(int64_t id, int32_t fps) {
+	if (fps <= 0) return;
+	if (fps > 240) fps = 240;
+	pthread_mutex_lock(&g_vmu);
+	vsess *s = vfind(id);
+	if (s) {
+		atomic_store(&s->new_fps, fps);
+		pthread_mutex_lock(&s->mu);
+		s->kick = 1;
+		pthread_cond_signal(&s->cv);
+		pthread_mutex_unlock(&s->mu);
+	}
 	pthread_mutex_unlock(&g_vmu);
 }
 

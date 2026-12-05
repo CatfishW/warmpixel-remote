@@ -69,6 +69,11 @@ func (q *videoQueue) canEncode(slow bool) bool {
 	defer q.mu.Unlock()
 	return q.pending == nil && (!slow || !q.sending)
 }
+func (q *videoQueue) hasPendingKey() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.pending != nil && q.pending.key
+}
 func (q *videoQueue) take() *encodedFrame {
 	q.mu.Lock()
 	defer q.mu.Unlock()

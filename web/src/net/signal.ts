@@ -73,6 +73,8 @@ export class Signal {
   private handlers = new Map<string, Set<Handler>>();
   private closed = false;
   private pingTimer = 0;
+  private iceTimer = 0;
+  private iceRefreshedAt = 0;
   rtt = 0;
 
   on(t: string, h: Handler) {
@@ -141,6 +143,9 @@ export class Signal {
     this.endpoint = ep;
     lastEndpoint = ep;
     this.welcome = welcome;
+    this.iceRefreshedAt = Date.now();
+    // Pre-warm relay latency ranking immediately so clicking Connect has 0 ms probe delay.
+    if (welcome.ice?.length > 1) void rankRelays(welcome.ice, 1800, false).catch(() => {});
     ws.onmessage = (ev) => {
       let m: any;
       try {
@@ -149,14 +154,25 @@ export class Signal {
         return;
       }
       if (m.t === 'pong') this.rtt = performance.now() - m.ts;
+      if (m.t === 'ice' && Array.isArray(m.ice) && this.welcome) {
+        this.welcome = { ...this.welcome, ice: m.ice };
+        this.iceRefreshedAt = Date.now();
+      }
       this.emit(m.t, m);
     };
     ws.onclose = () => {
       clearInterval(this.pingTimer);
+      clearInterval(this.iceTimer);
       this.ws = null;
       if (!this.closed) this.emit('close', {});
     };
-    this.pingTimer = window.setInterval(() => this.raw({ t: 'ping', ts: performance.now() }), 15000);
+    this.pingTimer = window.setInterval(() => {
+      this.raw({ t: 'ping', ts: performance.now() });
+      // Also refresh TURN credentials after sleep/hibernate when >3.5 h elapsed.
+      if (Date.now() - this.iceRefreshedAt > 3.5 * 3600_000) this.raw({ t: 'ice' });
+    }, 15000);
+    // Proactively refresh 12 h TURN credentials every 4 h so long-lived tabs/apps never expire.
+    this.iceTimer = window.setInterval(() => this.raw({ t: 'ice' }), 4 * 3600_000);
     this.raw({ t: 'ping', ts: performance.now() });
   }
 
@@ -182,6 +198,7 @@ export class Signal {
   close() {
     this.closed = true;
     clearInterval(this.pingTimer);
+    clearInterval(this.iceTimer);
     this.ws?.close();
   }
 }

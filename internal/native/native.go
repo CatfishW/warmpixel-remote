@@ -147,6 +147,13 @@ func (v *Video) SetBitrate(kbps int) {
 		C.wpr_video_bitrate(v.h, C.int32_t(kbps))
 	}
 }
+func (v *Video) SetFPS(fps int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.done {
+		C.wpr_video_fps(v.h, C.int32_t(fps))
+	}
+}
 
 // The OS can stop capture during startup, before the session has installed it.
 func (v *Video) SetStopHandler(f func(string)) {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { Modal, toast } from './common.tsx';
 import { Icon } from './icons.tsx';
-import { Account, deleteAccount, loadAccount, login, logout, register } from '../net/account.ts';
+import { ACCOUNT_USER_RE, Account, deleteAccount, loadAccount, login, logout, register } from '../net/account.ts';
 import { loadDevices, syncAccount } from '../store.ts';
 import { api, isLocal, LocalState } from '../local.ts';
 
@@ -26,14 +26,20 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
   }, [acct]);
 
   const submit = async () => {
+    const cleanUser = user.trim();
+    if (!ACCOUNT_USER_RE.test(cleanUser)) return toast('账号名需 3–40 位字母、数字或 _.@-', 'err');
     if (tab === 'register' && pw !== pw2) return toast('两次输入的密码不一致', 'err');
     if (pw.length < 8) return toast('密码至少 8 位', 'err');
     setBusy(tab === 'login' ? '登录中…' : '注册中…');
     try {
-      await (tab === 'login' ? login(user, pw) : register(user, pw));
+      await (tab === 'login' ? login(cleanUser, pw) : register(cleanUser, pw));
       setBusy('同步设备中…');
-      await syncAccount();
-      toast(`已登录，设备列表已同步（${loadDevices().length} 台）`, 'ok');
+      try {
+        await syncAccount();
+        toast(`${tab === 'register' ? '注册成功，' : ''}已登录并同步（${loadDevices().length} 台）`, 'ok');
+      } catch {
+        toast(`${tab === 'register' ? '注册成功，' : ''}已登录（设备列表将在稍后同步）`, 'ok');
+      }
       setPw('');
       setPw2('');
     } catch (e: any) {
@@ -105,7 +111,7 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
       </div>
       <div class="field">
         <label>账号</label>
-        <input class="input" autoComplete="username" placeholder="3–40 位字母、数字或 _.@-" value={user} onInput={(e) => setUser((e.target as HTMLInputElement).value)} />
+        <input class="input" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellcheck={false} placeholder="3–40 位字母、数字或 _.@-" value={user} onInput={(e) => setUser((e.target as HTMLInputElement).value)} />
       </div>
       <div class="field">
         <label>密码（至少 8 位）</label>

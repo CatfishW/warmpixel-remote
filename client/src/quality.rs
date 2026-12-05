@@ -66,13 +66,17 @@ impl AdaptiveVideo {
         let saturated =
             bwe > 0.0 && sent_kbps >= bwe * 0.65 && bwe * 1000.0 < pixels * fps as f64 * 0.055;
         let slow = moving
-            && (saturated || loss >= 3.0 || drops >= 3 || (freeze && received < host_fps * 0.75));
+            && (saturated
+                || drops >= 3
+                || loss >= 5.0
+                || (loss >= 2.5 && received < host_fps * 0.85)
+                || (freeze && received < host_fps * 0.75));
         let spare = moving
             && !slow
             && received >= fps as f64 * 0.85
-            && loss < 0.5
+            && loss < 1.0
             && !freeze
-            && bwe * 1000.0 > pixels * fps as f64 * 0.11;
+            && bwe * 1000.0 > pixels * fps as f64 * 0.10;
         self.link_slow = if slow {
             self.link_slow.saturating_add(1)
         } else {
@@ -92,7 +96,7 @@ impl AdaptiveVideo {
                 .find(|&v| v < fps && v <= fps * 4 / 5)
                 .unwrap_or(15)
                 .min(desired)
-        } else if self.link_clear >= 12 && self.fps_limit > 0 {
+        } else if self.link_clear >= 8 && self.fps_limit > 0 {
             levels
                 .iter()
                 .copied()
@@ -108,7 +112,7 @@ impl AdaptiveVideo {
         self.fps_limit = if next >= desired { 0 } else { next };
         self.link_slow = 0;
         self.link_clear = 0;
-        self.link_cooldown = 4;
+        self.link_cooldown = 3;
         true
     }
 
@@ -127,9 +131,9 @@ impl AdaptiveVideo {
         let period = 1000.0 / target.clamp(15.0, 240.0);
         let active = host_fps >= 6.0 && host_ms > 0.0;
         let cost = host_ms.max(decode_ms);
-        let slow = active && (cost > 1.1 * period || network_loss > 3.0);
+        let slow = active && (cost > 1.1 * period || network_loss > 4.5);
         let spare =
-            active && host_fps >= target * 0.85 && cost < 0.52 * period && network_loss < 0.5;
+            active && host_fps >= target * 0.85 && cost < 0.55 * period && network_loss < 1.0;
         self.pressured = if slow {
             self.pressured.saturating_add(1)
         } else {
@@ -142,12 +146,12 @@ impl AdaptiveVideo {
         };
         if self.pressured >= 3 && self.level + 1 < LEVELS.len() {
             self.level += 1;
-        } else if self.headroom >= 15 && self.level > 0 {
+        } else if self.headroom >= 10 && self.level > 0 {
             self.level -= 1;
         } else {
             return false;
         }
-        self.cooldown = 5;
+        self.cooldown = 3;
         self.pressured = 0;
         self.headroom = 0;
         true
@@ -167,7 +171,7 @@ mod tests {
         assert!(!q.sample(60., 17., 60.5, 3.4, 0.));
         assert!(q.sample(60., 17., 60.5, 3.4, 0.));
         assert_eq!(q.percent(), 83);
-        for _ in 0..19 {
+        for _ in 0..12 {
             assert!(!q.sample(60., 60., 6., 2., 0.));
         }
         assert!(q.sample(60., 60., 6., 2., 0.));

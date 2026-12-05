@@ -30,6 +30,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const [barVisible, setBarVisible] = useState(true);
   const [locked, setLocked] = useState(false);
   const [needTap, setNeedTap] = useState(false);
+  const [needPlay, setNeedPlay] = useState(false);
   const [pictureReset, setPictureReset] = useState(0);
   const [hello, setHello] = useState<any>(s.hello);
   const viewing = s.viewOnly;
@@ -43,7 +44,16 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const geom = useRef<VideoGeom>({ x: 0, y: 0, w: 1, h: 1 });
   const lastLocalMove = useRef(0);
   const hideTimer = useRef(0);
+  const prefsAudioRef = useRef(prefs.audio);
+  prefsAudioRef.current = prefs.audio;
+  const ensurePlayRef = useRef<(fromGesture?: boolean, rebind?: boolean) => void>(() => {});
   const [shownPanel, panelLeaving] = usePresence(panel, 120); // keep the popover mounted while it folds away
+
+  // Dismiss lingering mobile keyboard / scroll offset when entering a session.
+  useEffect(() => {
+    try { (document.activeElement as HTMLElement | null)?.blur?.(); } catch {}
+    try { window.scrollTo(0, 0); } catch {}
+  }, [s]);
 
   // The toolbar can wrap when controls arrive or a phone rotates.
   useEffect(() => {
@@ -54,21 +64,174 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     return () => observer.disconnect();
   }, []);
 
-  // ---- media
+  // ---- media (WebKit / iOS Safari / WeChat WKWebView / Android WebView safe)
   useEffect(() => {
     const v = video.current!;
+    v.defaultMuted = true;
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', 'true');
+    v.setAttribute('x5-playsinline', 'true');
+    v.setAttribute('x5-video-player-type', 'h5-page');
+    v.setAttribute('x5-video-player-fullscreen', 'false');
     v.srcObject = s.stream;
-    v.muted = !prefs.audio;
-    const play = () =>
-      v.play().catch(() => {
+    setNeedPlay(false);
+    setNeedTap(false);
+
+    let disposed = false;
+    let unmuteBlocked = false;
+    let playBlocked = false;
+    let attachedVideoId = s.stream.getVideoTracks()[0]?.id || '';
+    const ensurePlay = (fromGesture = false, rebind = false) => {
+      if (disposed) return;
+      if (fromGesture) {
+        unmuteBlocked = false;
+        playBlocked = false;
+      }
+      const tracks = s.stream.getTracks();
+      const vidId = s.stream.getVideoTracks()[0]?.id || '';
+      // Rebind srcObject ONLY when a brand-new video track was added after initial mount (WebKit bug),
+      // never during track.onunmute when an IDR frame is already decoding into <video>.
+      if (!v.srcObject) {
+        v.srcObject = s.stream;
+        attachedVideoId = vidId;
+      } else if (rebind && vidId && vidId !== attachedVideoId && v.readyState === 0) {
+        v.srcObject = new MediaStream(tracks);
+        attachedVideoId = vidId;
+      }
+      const wantAudio = prefsAudioRef.current;
+      const kickFrameIfBlank = () => {
+        if (!disposed && v.videoWidth === 0) s.refreshPicture(false);
+      };
+      const tryMuted = () => {
         v.muted = true;
-        v.play().catch(() => {});
-        if (prefs.audio) setNeedTap(true);
-      });
-    play();
-    const onTrack = () => play();
+        const p = v.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (disposed) return;
+            playBlocked = false;
+            setNeedPlay(false);
+            if (fromGesture) kickFrameIfBlank();
+            if (wantAudio && !unmuteBlocked) {
+              // Attempt unmuting only after muted playback is running; revert if WebKit pauses on unmute.
+              v.muted = false;
+              const p2 = v.play();
+              if (p2 && typeof p2.then === 'function') {
+                p2.then(() => {
+                  if (!disposed && v.paused) {
+                    unmuteBlocked = true;
+                    v.muted = true;
+                    v.play().catch(() => { if (!disposed) { playBlocked = true; setNeedPlay(true); } });
+                    setNeedTap(true);
+                  } else if (!disposed) {
+                    setNeedTap(false);
+                  }
+                }).catch(() => {
+                  if (disposed) return;
+                  unmuteBlocked = true;
+                  v.muted = true;
+                  v.play().catch(() => { if (!disposed) { playBlocked = true; setNeedPlay(true); } });
+                  setNeedTap(true);
+                });
+              }
+            }
+          }).catch(() => {
+            if (!disposed) {
+              playBlocked = true;
+              setNeedPlay(true);
+            }
+          });
+        }
+      };
+      if (fromGesture && wantAudio) {
+        v.muted = false;
+        const p = v.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (disposed) return;
+            playBlocked = false;
+            setNeedPlay(false);
+            setNeedTap(false);
+            kickFrameIfBlank();
+          }).catch(() => {
+            if (disposed) return;
+            unmuteBlocked = true;
+            setNeedTap(true);
+            tryMuted();
+          });
+        }
+        return;
+      }
+      tryMuted();
+    };
+    ensurePlayRef.current = ensurePlay;
+
+    const boundTracks = new WeakSet<MediaStreamTrack>();
+    const bindTrack = (track: MediaStreamTrack) => {
+      if (boundTracks.has(track)) return;
+      boundTracks.add(track);
+      const onUnmute = () => {
+        if (disposed) return;
+        ensurePlay(false, false);
+      };
+      track.addEventListener('unmute', onUnmute);
+    };
+    s.stream.getTracks().forEach(bindTrack);
+
+    const onTrack = (e: any) => {
+      if (e?.detail) bindTrack(e.detail as MediaStreamTrack);
+      // WebKit may miss a video track added after srcObject was set; rebind once per new video track id.
+      ensurePlay(false, e?.detail?.kind === 'video');
+    };
+    // Safety net: if the host flushed its warmup IDR milliseconds before <video> mounted on a static screen,
+    // ask once for a fresh keyframe after 350 ms so first paint never stalls waiting for PictureWatch.
+    const firstFrameKick = window.setTimeout(() => {
+      if (!disposed && v.videoWidth === 0 && !v.paused) s.ctl({ t: 'kf' });
+    }, 350);
+    const onReady = () => {
+      if (v.paused && !playBlocked) ensurePlay(false);
+      else if (!v.paused) setNeedPlay(false);
+    };
+    const onPlaying = () => {
+      playBlocked = false;
+      setNeedPlay(false);
+    };
+    const onPause = () => {
+      if (!disposed && !document.hidden && !playBlocked && v.muted) ensurePlay(false);
+    };
+    const onWxReady = () => {
+      const wx = (window as any).WeixinJSBridge;
+      if (wx?.invoke) wx.invoke('getNetworkType', {}, () => ensurePlay(false));
+      else ensurePlay(false);
+    };
+    // Capture-phase gesture unlock: runs BEFORE TouchLayer's preventDefault() so any tap starts video.
+    const onGestureUnlock = () => {
+      if (v.paused || v.videoWidth === 0) ensurePlay(true);
+    };
+
+    ensurePlay(false);
+    if ((window as any).WeixinJSBridge?.invoke) onWxReady();
+    document.addEventListener('WeixinJSBridgeReady', onWxReady);
     s.addEventListener('track', onTrack);
-    return () => s.removeEventListener('track', onTrack);
+    v.addEventListener('loadedmetadata', onReady);
+    v.addEventListener('canplay', onReady);
+    v.addEventListener('playing', onPlaying);
+    v.addEventListener('pause', onPause);
+    const root = wrap.current;
+    root?.addEventListener('touchstart', onGestureUnlock, { capture: true, passive: true });
+    root?.addEventListener('pointerdown', onGestureUnlock, { capture: true, passive: true });
+    return () => {
+      disposed = true;
+      clearTimeout(firstFrameKick);
+      document.removeEventListener('WeixinJSBridgeReady', onWxReady);
+      s.removeEventListener('track', onTrack);
+      v.removeEventListener('loadedmetadata', onReady);
+      v.removeEventListener('canplay', onReady);
+      v.removeEventListener('playing', onPlaying);
+      v.removeEventListener('pause', onPause);
+      root?.removeEventListener('touchstart', onGestureUnlock, true);
+      root?.removeEventListener('pointerdown', onGestureUnlock, true);
+    };
   }, [s]);
 
   // Lowest-latency render path: draw each frame as soon as it is decoded.
@@ -236,11 +399,16 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   }, [s, prefs.clipboard]);
   useEffect(() => {
     const f = () => pushClipboard();
-    const resume = () => { if (!document.hidden) s.refreshPicture(false); };
+    const resume = () => {
+      if (!document.hidden) {
+        ensurePlayRef.current(false);
+        s.refreshPicture(false);
+      }
+    };
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('focus', f);
     return () => { window.removeEventListener('focus', f); document.removeEventListener('visibilitychange', resume); };
-  }, [pushClipboard]);
+  }, [pushClipboard, s]);
 
   // ---- local cursor
   const placeCursor = (x: number, y: number, visible = true) => {
@@ -435,7 +603,8 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   return (
     <div class="session" onPointerMove={viewing ? e => revealBar(e.clientY) : undefined} ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', cursor: !interactive || touch || prefs.cursor === 'embed' ? 'default' : 'none', touchAction: viewing ? 'auto' : 'none' }}>
       <div class={`video-surface ${prefs.scale === '1:1' ? 'native-pixels' : ''}`}><div class="video-canvas">
-        <video ref={video} playsInline autoPlay disablePictureInPicture
+        <video ref={video} muted playsInline autoPlay disablePictureInPicture
+          {...({ 'webkit-playsinline': 'true', 'x5-playsinline': 'true', 'x5-video-player-type': 'h5-page', 'x5-video-player-fullscreen': 'false' } as any)}
           style={{ objectFit: prefs.scale === 'cover' ? 'cover' : prefs.scale === 'stretch' ? 'fill' : 'contain',
             filter: prefs.brightness !== 100 ? `brightness(${Math.max(50, Math.min(120, prefs.brightness || 100))}%)` : undefined }} />
       </div></div>
@@ -443,8 +612,15 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       <img ref={curImg} alt="" style={{ position: 'fixed', left: 0, top: 0, display: 'none', pointerEvents: 'none', zIndex: 5, willChange: 'transform' }} />
       {touch && interactive && <TouchLayer pictureReset={pictureReset} onFit={fitPicture} s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
       {showStats && <StatsOverlay s={s} stats={stats} hello={hello} />}
-      {needTap && (
-        <button class="btn accent ui-layer attn" style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 30 }} onClick={() => (video.current!.muted = false, video.current!.play(), setNeedTap(false))}>
+      {needPlay && (
+        <div class="ui-layer" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none', zIndex: 35 }}>
+          <button class="btn primary lg attn" style={{ pointerEvents: 'auto' }} onClick={() => ensurePlayRef.current(true, false)}>
+            <Icon name="monitor" /> 点击显示画面
+          </button>
+        </div>
+      )}
+      {needTap && !needPlay && (
+        <button class="btn accent ui-layer attn" style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 30 }} onClick={() => (ensurePlayRef.current(true), setNeedTap(false))}>
           <Icon name="speaker" /> 点击开启声音
         </button>
       )}

@@ -81,6 +81,8 @@ func main() {
 	}
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Write([]byte(`{"ok":true,"mode":"` + *mode + `"}`))
 	})
 	// Tiny RTT probe used by clients to rank signaling endpoints / regions.
@@ -128,11 +130,23 @@ func main() {
 		rp.Director = func(r *http.Request) {
 			ip := r.Header.Get("X-Real-IP")
 			if ip == "" {
-				ip = strings.Split(r.RemoteAddr, ":")[0]
+				if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+					ip = host
+				} else {
+					ip = r.RemoteAddr
+				}
 			}
 			base(r)
 			r.Host = u.Host
 			r.Header.Set("X-Real-IP", ip)
+		}
+		rp.ModifyResponse = func(resp *http.Response) error {
+			for _, hdr := range []string{"Access-Control-Allow-Origin", "X-Content-Type-Options"} {
+				if vals := resp.Header.Values(hdr); len(vals) > 1 {
+					resp.Header.Set(hdr, vals[0])
+				}
+			}
+			return nil
 		}
 		rp.FlushInterval = -1
 		mux.Handle("/ws", rp)

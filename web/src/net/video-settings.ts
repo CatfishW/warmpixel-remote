@@ -5,7 +5,10 @@ export function videoRequest(p: ViewPrefs, hz: number, width: number, height: nu
   const preset = QUALITY[p.quality] || QUALITY.auto;
   const dpr = Math.min(deviceScale || 1, 2);
   let w = Math.round(width * dpr), h = Math.round(height * dpr);
-  if (touch) w = h = Math.round(Math.max(w, h) * 1.6);
+  if (touch) {
+    const overscan = Math.round(Math.max(w, h) * 1.35);
+    w = h = preset.edge === 0 ? Math.min(2048, overscan) : Math.max(w, h, preset.edge);
+  }
   if (preset.edge > 0) { w = Math.min(w, preset.edge); h = Math.min(h, preset.edge); }
   if (p.quality === 'original' || p.quality === 'text') w = h = 0;
   const fps = Math.max(1, Math.min(p.fps || hz || 60, p.quality === 'text' ? 30 : 240));

@@ -45,8 +45,10 @@ static const GUID WPR_CAPI_GOPSize = WPR_GUID(STATIC_CODECAPI_AVEncMPVGOPSize);
 static const GUID WPR_CAPI_BFrames = WPR_GUID(STATIC_CODECAPI_AVEncMPVDefaultBPictureCount);
 static const GUID WPR_CAPI_QualityVsSpeed = WPR_GUID(STATIC_CODECAPI_AVEncCommonQualityVsSpeed);
 static const GUID WPR_CAPI_CABAC = WPR_GUID(STATIC_CODECAPI_AVEncH264CABACEnable);
+static const GUID WPR_CAPI_BufferSize = WPR_GUID(STATIC_CODECAPI_AVEncCommonBufferSize);
+static const GUID WPR_CAPI_MaxNumRefFrame = WPR_GUID(STATIC_CODECAPI_AVEncVideoMaxNumRefFrame);
 
-#define RING 6  // NV12 textures cycling through the hardware encoder
+#define RING 4  // NV12 textures cycling through the hardware encoder (bounded low-latency depth)
 #define MAXQ 32 // in-flight frame metadata
 
 typedef HRESULT(WINAPI *pfn_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
@@ -89,6 +91,8 @@ typedef struct {
 	volatile LONG64 changes;
 	volatile LONG64 key_req_us;
 	volatile LONG new_kbps;
+	volatile LONG new_fps;
+	volatile LONG key_wait_frames;
 	SRWLOCK cb_lock;
 	int dead;
 	int lost; // device lost / fatal: rebuild the whole pipeline
@@ -490,6 +494,16 @@ static void deliver(video *v, IMFSample *s) {
 		size_t n = (p && len) ? assemble(v, p, len, &key) : 0;
 		IMFMediaBuffer_Unlock(mb);
 		if (n) {
+			if (key) {
+				InterlockedExchange(&v->key_wait_frames, 0);
+			} else if (InterlockedCompareExchange(&v->key_wait_frames, 0, 0) > 0) {
+				// Some GPU MFTs return S_OK for ForceKeyFrame while ignoring it; reset after 3 misses.
+				if (InterlockedIncrement(&v->key_wait_frames) >= 4) {
+					WPR_DBG("video: ForceKeyFrame produced no IRAP after 3 frames, resetting encoder");
+					InterlockedExchange(&v->key_wait_frames, 0);
+					v->force_failed = 1;
+				}
+			}
 			int64_t now = wpr_now_us();
 			int64_t enc = now - m.submit_us;
 			emit(v, n, key, m.cap_us, (int32_t)(enc > 0x7fffffff ? 0x7fffffff : enc));
@@ -599,6 +613,7 @@ static void capi_configure(video *v, int post) {
 				capi_u32(v, &WPR_CAPI_RateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
 		}
 		capi_u32(v, &WPR_CAPI_BFrames, 0);
+		capi_u32(v, &WPR_CAPI_MaxNumRefFrame, 1);
 		if (v->cfg.gop > 0) {
 			capi_u32(v, &WPR_CAPI_GOPSize, (UINT32)v->cfg.gop);
 		} else if (FAILED(capi_u32(v, &WPR_CAPI_GOPSize, 0x7fffffff)) && FAILED(capi_u32(v, &WPR_CAPI_GOPSize, 0xffff))) {
@@ -610,6 +625,7 @@ static void capi_configure(video *v, int post) {
 	}
 	HRESULT ll = capi_bool(v, &WPR_CAPI_LowLatency, TRUE);
 	HRESULT br = capi_u32(v, &WPR_CAPI_MeanBitRate, bps);
+	capi_u32(v, &WPR_CAPI_BufferSize, bps / 4 > 65536 ? bps / 4 : 65536);
 	if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, bps / 2 * 3);
 	if (post) WPR_DBG("video: codecapi lowlatency=0x%08lx bitrate=0x%08lx vbr=%d", (unsigned long)ll, (unsigned long)br, v->vbr);
 }
@@ -1540,7 +1556,8 @@ static HRESULT make_tex_sample(ID3D11Texture2D *tex, IMFSample **out) {
 static int can_submit(video *v) {
 	if (!v->mft || !v->have_desk) return 0;
 	if (v->async && v->need_input <= 0) return 0;
-	if (v->hw_input && meta_inflight(v) >= RING - 1) return 0; // ring texture may still be read by the encoder
+	// Cap in-flight frames to 2 (1 encoding + 1 queued) to avoid multi-frame GPU latency buildup.
+	if (v->hw_input && meta_inflight(v) >= 2) return 0;
 	AcquireSRWLockShared(&v->cb_lock);
     int ready=!v->dead && !v->stop && wprVideoReady(v->handle);
     ReleaseSRWLockShared(&v->cb_lock);
@@ -1573,9 +1590,11 @@ static int encode_frame(video *v, int64_t cap_us) {
 	int key = 0;
 	if (InterlockedExchange(&v->want_key, 0)) {
 		key = 1;
+		InterlockedExchange(&v->key_wait_frames, 1);
 		HRESULT kh = capi_u32(v, &WPR_CAPI_ForceKeyFrame, 1);
 		if (FAILED(kh)) {
 			WPR_DBG("video: ForceKeyFrame failed 0x%08lx", (unsigned long)kh);
+			InterlockedExchange(&v->key_wait_frames, 0);
 			v->force_failed = 1;
 		}
 	}
@@ -1946,11 +1965,19 @@ static int video_setup(video *v, char *err, int errlen) {
 // capture thread
 
 static void video_loop(video *v) {
-	const int64_t interval = 1000000 / v->fps;
-	const int64_t min_gap = interval * 97 / 100;
+	int64_t interval = 1000000 / v->fps;
+	int64_t min_gap = interval * 92 / 100;
 	int64_t last_enc = 0, dirty_cap = 0, next_retry = 0;
 	int dirty = 0, fails = 0;
 	while (!v->stop) {
+		LONG nfps = InterlockedExchange(&v->new_fps, 0);
+		if (nfps > 0 && nfps != v->fps) {
+			v->fps = (int)nfps;
+			v->frame_dur = 10000000 / v->fps;
+			interval = 1000000 / v->fps;
+			min_gap = interval * 92 / 100;
+			WPR_DBG("video: fps -> %d (seamless)", v->fps);
+		}
 		if (v->force_failed && !v->lost) {
 			int hw = v->hw_input;
 			WPR_DBG("video: restarting encoder for a keyframe");
@@ -1978,8 +2005,10 @@ static void video_loop(video *v) {
 		LONG kb = InterlockedExchange(&v->new_kbps, 0);
 		if (kb > 0 && kb != v->kbps) {
 			v->kbps = kb;
-			HRESULT hr = capi_u32(v, &WPR_CAPI_MeanBitRate, (UINT32)kb * 1000);
-			if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, (UINT32)kb / 2 * 3000);
+			UINT32 bps = (UINT32)kb * 1000;
+			HRESULT hr = capi_u32(v, &WPR_CAPI_MeanBitRate, bps);
+			capi_u32(v, &WPR_CAPI_BufferSize, bps / 4 > 65536 ? bps / 4 : 65536);
+			if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, bps / 2 * 3);
 			WPR_DBG("video: bitrate -> %ld kbps (0x%08lx)", kb, (unsigned long)hr);
 		}
 		int64_t now = wpr_now_us();
@@ -1993,7 +2022,7 @@ static void video_loop(video *v) {
 			}
 			if (!v->dupl) {
 				// Desktop unavailable (secure desktop, mode change): still honour keyframe requests.
-				if (v->want_key && v->have_desk && can_submit(v) && now - v->key_req_us >= 40000) {
+				if (v->want_key && v->have_desk && can_submit(v) && now - v->key_req_us >= 8000) {
 					encode_frame(v, now);
 					last_enc = now;
 				}
@@ -2012,8 +2041,8 @@ static void video_loop(video *v) {
 			fails = r < 0 ? fails + 1 : 0;
 			continue;
 		}
-		if (!dirty && v->want_key && v->have_desk && now - v->key_req_us >= 40000) {
-			dirty = 1; // static screen: re-encode the last frame as a keyframe
+		if (!dirty && v->want_key && v->have_desk && now - v->key_req_us >= 8000) {
+			dirty = 1; // static screen: re-encode the last frame as a keyframe promptly (8 ms)
 			dirty_cap = now;
 			continue;
 		}
@@ -2021,7 +2050,7 @@ static void video_loop(video *v) {
 		if (dirty) {
 			t = can_submit(v) ? last_enc + min_gap - now : 1000;
 		} else if (v->want_key && v->have_desk) {
-			int64_t k = v->key_req_us + 40000 - now;
+			int64_t k = v->key_req_us + 8000 - now;
 			if (k < t) t = k;
 		}
 		if (t < 0) t = 0;
@@ -2148,17 +2177,43 @@ static void video_destroy(video *v) {
 
 static int g_codec_cache[3] = {-1, -1, -1};
 
-static int probe_mft(const GUID *sub, UINT32 flags) {
+static int probe_mft(const GUID *sub, UINT32 flags, int verify_d3d11) {
 	MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, MFVideoFormat_NV12};
 	MFT_REGISTER_TYPE_INFO out = {MFMediaType_Video, *sub};
 	IMFActivate **acts = NULL;
 	UINT32 n = 0;
 	HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &in, &out, &acts, &n);
+	int ok = 0;
+	if (SUCCEEDED(hr) && acts && n > 0) {
+		if (!verify_d3d11) {
+			ok = 1;
+		} else {
+			for (UINT32 i = 0; i < n && !ok; i++) {
+				IMFTransform *t = NULL;
+				if (SUCCEEDED(IMFActivate_ActivateObject(acts[i], &IID_IMFTransform, (void **)&t)) && t) {
+					IMFAttributes *at = NULL;
+					UINT32 aware = 0;
+					if (SUCCEEDED(IMFTransform_GetAttributes(t, &at)) && at) {
+						IMFAttributes_GetUINT32(at, &MF_SA_D3D11_AWARE, &aware);
+						IMFAttributes_Release(at);
+					}
+					if (aware) ok = 1;
+					IMFShutdown *sd = NULL;
+					if (SUCCEEDED(IMFTransform_QueryInterface(t, &IID_IMFShutdown, (void **)&sd)) && sd) {
+						IMFShutdown_Shutdown(sd);
+						IMFShutdown_Release(sd);
+					}
+					IMFTransform_Release(t);
+					IMFActivate_ShutdownObject(acts[i]);
+				}
+			}
+		}
+	}
 	if (acts) {
 		for (UINT32 i = 0; i < n; i++) IMFActivate_Release(acts[i]);
 		CoTaskMemFree(acts);
 	}
-	return SUCCEEDED(hr) && n > 0;
+	return ok;
 }
 
 int wpr_codec_supported(int codec) {
@@ -2168,9 +2223,10 @@ int wpr_codec_supported(int codec) {
 	wpr_ensure_init();
 	int com = wpr_com_enter();
 	const GUID *sub = codec == WPR_CODEC_HEVC ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
-	int r = probe_mft(sub, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER);
+	// For HEVC, verify a D3D11-aware hardware MFT actually activates (avoids false positives on Store/broken MFTs).
+	int r = probe_mft(sub, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, codec == WPR_CODEC_HEVC);
 	// H.264 always works: Microsoft's software encoder ships with Windows (except N editions without the Media Feature Pack).
-	if (!r && codec == WPR_CODEC_H264) r = probe_mft(sub, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+	if (!r && codec == WPR_CODEC_H264) r = probe_mft(sub, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, 0);
 	wpr_com_leave(com);
 	g_codec_cache[codec] = r;
 	return r;
@@ -2271,6 +2327,15 @@ void wpr_video_bitrate(int64_t s, int32_t kbps) {
 	video *v = reg_lock(&g_vreg, s);
 	if (!v) return;
 	InterlockedExchange(&v->new_kbps, kbps);
+	reg_unlock(&g_vreg);
+}
+
+void wpr_video_fps(int64_t s, int32_t fps) {
+	if (fps <= 0) return;
+	if (fps > 240) fps = 240;
+	video *v = reg_lock(&g_vreg, s);
+	if (!v) return;
+	InterlockedExchange(&v->new_fps, fps);
 	reg_unlock(&g_vreg);
 }
 

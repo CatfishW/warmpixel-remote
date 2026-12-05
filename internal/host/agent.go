@@ -197,16 +197,22 @@ func (a *Agent) connect(ctx context.Context) error {
 	if err := a.send(map[string]any{"t": "host", "id": st.DeviceID, "secret": st.DeviceSecret, "name": st.Name, "os": runtime.GOOS, "ver": Version, "nics": localNICs(), "acct": st.AccountToken}); err != nil {
 		return err
 	}
-	// keepalive pings from our side as well (NAT / proxies)
+	// keepalive pings + periodic TURN credential refresh (12 h TTL -> refresh every 4 h)
 	go func() {
 		t := time.NewTicker(25 * time.Second)
+		iceT := time.NewTicker(4 * time.Hour)
 		defer t.Stop()
+		defer iceT.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
 				if a.send(map[string]any{"t": "ping", "ts": time.Now().UnixMilli()}) != nil {
+					return
+				}
+			case <-iceT.C:
+				if a.send(map[string]any{"t": "ice"}) != nil {
 					return
 				}
 			}
@@ -249,6 +255,21 @@ func (a *Agent) connect(ctx context.Context) error {
 			a.mu.Unlock()
 			log.Printf("online as %s", m.ID)
 			a.emit(Event{Type: "status", Online: true, ID: m.ID})
+			// Pre-warm system relay RTT ranking in the background so incoming sessions connect immediately.
+			if len(m.ICE) > 1 {
+				iceCopy := append([]webrtc.ICEServer(nil), m.ICE...)
+				go func() {
+					pctx, pcancel := context.WithTimeout(ctx, 4*time.Second)
+					defer pcancel()
+					a.systemRoutes.Select(pctx, iceCopy, false)
+				}()
+			}
+		case "ice":
+			if len(m.ICE) > 0 {
+				a.mu.Lock()
+				a.iceSrv = m.ICE
+				a.mu.Unlock()
+			}
 		case "from":
 			var b body
 			if err := json.Unmarshal(m.Body, &b); err != nil {

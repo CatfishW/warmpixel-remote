@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -264,13 +265,17 @@ func (s *Store) DeleteAccount(user string) {
 // ---- HTTP
 
 type accountAPI struct {
-	hub     *Hub
-	st      *Store
-	lim     *sourceLimits
-	workers chan struct{}
+	hub      *Hub
+	st       *Store
+	lim      *sourceLimits
+	proxyLim *rate.Limiter
+	workers  chan struct{}
 }
 
 func (a *accountAPI) allow(ip string) bool {
+	if net.ParseIP(ip).IsLoopback() {
+		return a.proxyLim.Allow()
+	}
 	return a.lim.allow(ip)
 }
 
@@ -294,13 +299,20 @@ func (h *Hub) RegisterAccountAPI(mux *http.ServeMux) error {
 	if err := h.cfg.Store.initAccounts(); err != nil {
 		return err
 	}
-	a := &accountAPI{hub: h, st: h.cfg.Store, lim: newSourceLimits(rate.Every(3*time.Second), 10), workers: make(chan struct{}, 4)}
+	a := &accountAPI{
+		hub:      h,
+		st:       h.cfg.Store,
+		lim:      newSourceLimits(rate.Every(3*time.Second), 10),
+		proxyLim: rate.NewLimiter(rate.Every(200*time.Millisecond), 40),
+		workers:  make(chan struct{}, 8),
+	}
 	cors := func(f http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			// Token auth (no cookies), so any origin may call — the desktop app runs on 127.0.0.1.
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Max-Age", "600")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(204)
 				return
@@ -314,7 +326,12 @@ func (h *Hub) RegisterAccountAPI(mux *http.ServeMux) error {
 	}
 	readCred := func(w http.ResponseWriter, r *http.Request) (cred, []byte, bool) {
 		var c cred
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&c) != nil || !userRe.MatchString(c.User) {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&c) != nil {
+			jsonOut(w, 400, map[string]string{"error": "请求格式无效"})
+			return c, nil, false
+		}
+		c.User = strings.TrimSpace(c.User)
+		if !userRe.MatchString(c.User) {
 			jsonOut(w, 400, map[string]string{"error": "账号名需 3–40 位字母、数字或 _.@-"})
 			return c, nil, false
 		}
@@ -326,7 +343,11 @@ func (h *Hub) RegisterAccountAPI(mux *http.ServeMux) error {
 		return c, auth, true
 	}
 	mux.HandleFunc("/api/account/register", cors(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !a.allow(h.clientIP(r)) {
+		if r.Method != http.MethodPost {
+			jsonOut(w, 405, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !a.allow(h.clientIP(r)) {
 			jsonOut(w, 429, map[string]string{"error": "请稍后再试"})
 			return
 		}
@@ -353,7 +374,11 @@ func (h *Hub) RegisterAccountAPI(mux *http.ServeMux) error {
 		jsonOut(w, 200, map[string]string{"token": tok, "user": c.User})
 	}))
 	mux.HandleFunc("/api/account/login", cors(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !a.allow(h.clientIP(r)) {
+		if r.Method != http.MethodPost {
+			jsonOut(w, 405, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !a.allow(h.clientIP(r)) {
 			jsonOut(w, 429, map[string]string{"error": "尝试太频繁，请稍后再试"})
 			return
 		}

@@ -46,12 +46,12 @@ pub extern "C" fn wpr_video_size(
     ((width & !1) << 32) | height
 }
 
-/// Retain roughly 250 ms of full-size media packets for NACK recovery.
+/// Retain roughly 500 ms of full-size media packets for NACK recovery across high-RTT relays.
 #[no_mangle]
 pub extern "C" fn wpr_history_packets(max_kbps: u32) -> u32 {
-    (max_kbps.clamp(1, 500000) * 250 / (1180 * 8))
+    (max_kbps.clamp(1, 500000) * 500 / (1180 * 8))
         .next_power_of_two()
-        .clamp(512, 8192)
+        .clamp(1024, 16384)
 }
 
 /// Verify the exact wire bytes before parsing JSON.
@@ -91,7 +91,7 @@ mod tests {
         );
         let (w, h) = dims(wpr_video_size(2160, 3840, 0, 0, 240));
         assert!(w * h <= 2560 * 1440 / 2 && w % 2 == 0 && h % 2 == 0);
-        assert_eq!(wpr_history_packets(24000), 1024);
-        assert_eq!(wpr_history_packets(500000), 8192);
+        assert_eq!(wpr_history_packets(24000), 2048);
+        assert_eq!(wpr_history_packets(500000), 16384);
     }
 }

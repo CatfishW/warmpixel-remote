@@ -73,6 +73,9 @@ class MainActivity : Activity() {
         }
         paintSystemBars()
         web.overScrollMode = WebView.OVER_SCROLL_NEVER
+        if (Build.VERSION.SDK_INT >= 26) {
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val u = request.url
@@ -93,6 +96,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        web.onResume()
+        web.resumeTimers()
         updater.returnedFromInstaller()
         updateTick.run()
     }

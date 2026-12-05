@@ -32,6 +32,7 @@ fn asset_path(root: &Path, uri: &str) -> Option<PathBuf> {
 
 fn serve(mut stream: TcpStream, root: &Path, origin: &str) -> io::Result<()> {
     use std::io::Read;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new((&stream).take(8192));

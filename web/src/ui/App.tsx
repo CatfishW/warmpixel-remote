@@ -7,7 +7,7 @@ import { TerminalView } from './TerminalView.tsx';
 import { Toasts, toast } from './common.tsx';
 import { videoRequest } from '../net/video-settings.ts';
 import { Signal } from '../net/signal.ts';
-import { RemoteSession, Credentials, localCaps, platformName } from '../net/session.ts';
+import { RemoteSession, Credentials, localCaps, platformName, preloadClient } from '../net/session.ts';
 import { fmtId, loadDevices, loadPrefs, upsertDevice, ViewPrefs } from '../store.ts';
 import { ConnectOverlay, ConnectState, TvOff } from './fx/ConnectOverlay.tsx';
 import { markReturning } from './fx/motion.ts';
@@ -40,6 +40,7 @@ export function App() {
   const tries = useRef(0);
   const generation = useRef(0);
   const recoveryTimer = useRef(0);
+  const h264Hosts = useRef(new Set<string>());
 
   useEffect(() => {
     let stop = false;
@@ -68,24 +69,28 @@ export function App() {
         });
     };
     open();
+    // Warm up the Rust WASM session core while the user views the device list.
+    const warm = window.setTimeout(() => void preloadClient().catch(() => {}), 50);
     return () => {
       stop = true;
       generation.current++;
+      clearTimeout(warm);
       clearTimeout(timer);
       clearTimeout(recoveryTimer.current);
       sigRef.current?.close();
     };
   }, []);
 
-  const connect = async (id: string, cred: Credentials, remember: boolean, mode: '' | 'terminal' | 'view' = '', recovering = false, route: 'normal' | 'fresh' | 'all' = 'normal') => {
+  const connect = async (id: string, cred: Credentials, remember: boolean, mode: '' | 'terminal' | 'view' = '', recovering = false, route: 'normal' | 'fresh' | 'all' = 'normal', forceH264 = false) => {
     const signal = sigRef.current;
     if (!signal) return;
     clearTimeout(recoveryTimer.current);
     const attempt = ++generation.current;
     lastArgs.current = [id, cred, remember, mode];
+    const cleanId = id.replace(/\D/g, '');
     const s = new RemoteSession(id, signal, mode === 'view');
     pending.current = s;
-    const known = loadDevices().find((d) => d.id === id.replace(/\D/g, ''));
+    const known = loadDevices().find((d) => d.id === cleanId);
     const base = { id: fmtId(id), name: known?.note || known?.name || undefined, os: known?.os, tries: tries.current };
     const fail = (msg: string) => setCx((c) => ({ ...base, stage: c?.stage || 'connecting', label: '', err: msg }));
     let live = false; // the session is on screen
@@ -98,7 +103,11 @@ export function App() {
     s.displayHz = caps.fps;
     const initial = videoRequest(prefs, s.displayHz, innerWidth, innerHeight, devicePixelRatio, caps.touch, mode === 'view');
     Object.assign(caps, { w: initial.w, h: initial.h, fps: initial.fps, kbps: initial.maxKbps, detail: initial.detail });
-    if (prefs.codec !== 'auto') caps.codecs = [prefs.codec, 'H264'];
+    if (forceH264 || (prefs.codec === 'auto' && h264Hosts.current.has(cleanId))) {
+      caps.codecs = ['H264'];
+    } else if (prefs.codec !== 'auto') {
+      caps.codecs = [prefs.codec, 'H264'];
+    }
     s.addEventListener('state', (e: any) => {
       const st = e.detail as string;
       if (STAGE[st]) {
@@ -146,6 +155,16 @@ export function App() {
     });
     s.addEventListener('hello', () => {
       if (!s.viewOnly && remember && s.hello?.caps?.pair && !cred.pairing) s.ctl({ t: 'pair', name: prefs.name });
+    });
+    s.addEventListener('codec-fallback', () => {
+      if (attempt !== generation.current || forceH264) return;
+      h264Hosts.current.add(cleanId);
+      const paired = loadDevices().find((d) => d.id === s.hostId)?.pairing;
+      const nextMode = s.viewOnly ? 'view' : mode;
+      toast('正在切换兼容编码（H.264）以显示画面…');
+      s.close();
+      setSess(null);
+      void connect(id, paired && !cred.ask ? { pairing: paired } : cred, remember, nextMode, recovering, route, true);
     });
     setBusy('连接中…');
     s.start(cred, prefs.name, caps).catch((err) => {

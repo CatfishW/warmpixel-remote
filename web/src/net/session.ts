@@ -11,6 +11,52 @@ import { browserIceServers } from './turn.ts';
 import { routeFor } from './relay-route.ts';
 import { loadAccount } from './account.ts';
 
+let wasmReady: Promise<unknown> | null = null;
+let cachedCodecs: Promise<string[]> | null = null;
+
+function probeCodecs(): Promise<string[]> {
+  return (cachedCodecs ??= (async () => {
+    const codecs: string[] = [];
+    try {
+      const rc = RTCRtpReceiver.getCapabilities('video');
+      const mimes = new Set((rc?.codecs || []).map((c) => c.mimeType.toUpperCase()));
+      const hw = async (contentType: string) => {
+        try {
+          const r = await navigator.mediaCapabilities.decodingInfo({
+            type: 'webrtc',
+            video: { contentType, width: 1920, height: 1080, framerate: 60, bitrate: 20_000_000 },
+          } as any);
+          return r.supported && r.powerEfficient;
+        } catch {
+          return false;
+        }
+      };
+      const [hevc, av1] = await Promise.all([
+        mimes.has('VIDEO/H265') ? hw('video/h265') : Promise.resolve(false),
+        mimes.has('VIDEO/AV1') ? hw('video/av1') : Promise.resolve(false),
+      ]);
+      if (hevc) codecs.push('H265');
+      if (av1) codecs.push('AV1');
+      if (mimes.has('VIDEO/H264')) codecs.push('H264');
+    } catch {
+      codecs.push('H264');
+    }
+    return codecs.length ? codecs : ['H264'];
+  })());
+}
+
+/** Pre-compile WASM + probe display Hz + probe hardware codecs in idle time so Connect starts in <5 ms. */
+export function preloadClient(): Promise<unknown> {
+  if (typeof window !== 'undefined') {
+    void displayRefresh().catch(() => {});
+    void probeCodecs().catch(() => {});
+  }
+  return (wasmReady ??= initClient({ module_or_path: wasmURL }).catch((e) => {
+    wasmReady = null;
+    throw e;
+  }));
+}
+
 export type SessionState = 'connecting' | 'knocking' | 'waiting' | 'verifying' | 'negotiating' | 'connected' | 'closed';
 
 export interface Credentials {
@@ -90,38 +136,17 @@ function displayRefresh(): Promise<number> {
 }
 
 export async function localCaps(): Promise<Caps> {
-  const codecs: string[] = [];
-  try {
-    const rc = RTCRtpReceiver.getCapabilities('video');
-    const mimes = new Set((rc?.codecs || []).map((c) => c.mimeType.toUpperCase()));
-    // Prefer codecs this device decodes in hardware.
-    const hw = async (contentType: string) => {
-      try {
-        const r = await navigator.mediaCapabilities.decodingInfo({
-          type: 'webrtc',
-          video: { contentType, width: 1920, height: 1080, framerate: 60, bitrate: 20_000_000 },
-        } as any);
-        return r.supported && r.powerEfficient;
-      } catch {
-        return false;
-      }
-    };
-    if (mimes.has('VIDEO/H265') && (await hw('video/h265'))) codecs.push('H265');
-    if (mimes.has('VIDEO/AV1') && (await hw('video/av1'))) codecs.push('AV1');
-    if (mimes.has('VIDEO/H264')) codecs.push('H264');
-  } catch {
-    codecs.push('H264');
-  }
+  const [codecs, fps] = await Promise.all([probeCodecs(), displayRefresh()]);
   // Same sizing rule as SessionView.requestVideo, so the host's first capture
   // already matches and no restart is needed after connecting.
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const touch = matchMedia('(pointer: coarse)').matches;
   let w = Math.round(window.innerWidth * dpr), h = Math.round(window.innerHeight * dpr);
   if (touch) {
-    w = Math.round(Math.max(w, h) * 1.6);
+    w = Math.min(2048, Math.round(Math.max(w, h) * 1.35));
     h = w;
   }
-  return { codecs, w, h, fps: await displayRefresh(), touch };
+  return { codecs: [...codecs], w, h, fps, touch };
 }
 
 export class RemoteSession extends EventTarget {
@@ -164,6 +189,10 @@ export class RemoteSession extends EventTarget {
   private pendingIce: RTCIceCandidateInit[] = [];
   private statsTimer = 0;
   private pingTimer = 0;
+  private requestedCodecs: string[] = [];
+  private connectedAt = 0;
+  private totalFramesDecoded = 0;
+  private codecFallbackFired = false;
   private previousSample?: { id: string; ts: number; bytes: number; frames: number; lost: number; received: number; decode: number; delay: number; emitted: number };
   private offs: (() => void)[] = [];
   t0 = performance.now();
@@ -215,7 +244,7 @@ export class RemoteSession extends EventTarget {
       }
       return null;
     });
-    await initClient({ module_or_path: wasmURL });
+    await preloadClient();
     if (this.state === 'closed') return;
     const leavePage = (e: PageTransitionEvent) => { if (!e.persisted) this.close(); };
     window.addEventListener('pagehide', leavePage);
@@ -246,6 +275,7 @@ export class RemoteSession extends EventTarget {
     if (acct && !cred.ask) add('acct', acct.access);
     if (cred.ask || auth.length === 0) add('ask', '');
     this.askOnly = auth.length === 1 && auth[0].kind === 'ask';
+    this.requestedCodecs = [...(caps.codecs || ['H264'])];
     this.set('knocking');
     this.mark('knock');
     this.sig.send(this.hostId, { k: 'knock', s: this.sid, name, os: platformName(), auth, caps });
@@ -333,15 +363,19 @@ export class RemoteSession extends EventTarget {
       this.pingTimer = window.setInterval(() => this.ctl({ t: 'ping', t0: performance.now() }), 1000);
     };
     pc.ontrack = (e) => {
-      // Render as soon as frames decode: no jitter buffer target (Chrome) / playout hint.
-      try {
-        (e.receiver as any).jitterBufferTarget = 0;
-      } catch {}
-      try {
-        (e.receiver as any).playoutDelayHint = 0;
-      } catch {}
+      const tuneReceiver = () => {
+        // Render as soon as frames decode: no jitter buffer target (Chrome) / playout hint.
+        try { (e.receiver as any).jitterBufferTarget = 0; } catch {}
+        try { (e.receiver as any).playoutDelayHint = 0; } catch {}
+      };
+      tuneReceiver();
       this.stream.addTrack(e.track);
-      if (e.track.kind === 'video') e.track.addEventListener('unmute', () => this.mark('first-frame'), { once: true });
+      if (e.track.kind === 'video') {
+        e.track.addEventListener('unmute', () => {
+          tuneReceiver();
+          this.mark('first-frame');
+        }, { once: true });
+      }
       this.fire('track', e.track);
     };
     pc.onicecandidate = (e) => {
@@ -356,6 +390,7 @@ export class RemoteSession extends EventTarget {
         if (this.state === 'connected' || this.pc !== pc) return;
         clearTimeout(this.setupTimer);
         this.connectMs = performance.now() - this.t0;
+        this.connectedAt = performance.now();
         this.mark('connected');
         this.picture.reset(performance.now());
         this.set('connected');
@@ -404,6 +439,13 @@ export class RemoteSession extends EventTarget {
       case 'pong': {
         this.stats.rtt = performance.now() - m.t0;
         break;
+      }
+      case 'codec-fallback': {
+        if (!this.codecFallbackFired) {
+          this.codecFallbackFired = true;
+          this.fire('codec-fallback', m);
+        }
+        return;
       }
       case 'bye':
         this.fail(m.reason === 'host ended the session' ? '对方结束了远控' : '会话已结束');
@@ -509,6 +551,7 @@ export class RemoteSession extends EventTarget {
           if (emitted > 0) this.stats.jitterMs = Math.max(0, Math.round((now.delay - old.delay) * 10000 / emitted) / 10);
         }
         if (old?.id !== now.id && now.frames > 0) decoded = 1;
+        if (now.frames > this.totalFramesDecoded) this.totalFramesDecoded = now.frames;
         freeze = old?.id === now.id && (s.freezeCount || 0) > (this.stats.freeze ?? 0);
         this.previousSample = now;
         if (s.frameWidth && s.frameHeight) this.stats.res = `${s.frameWidth}×${s.frameHeight}`;
@@ -551,6 +594,21 @@ export class RemoteSession extends EventTarget {
     if (this.hello && this.pc?.getReceivers().some(rx => rx.track?.kind === 'video')) {
       if (this.picture.update(time, decoded, incoming, (h.sourceUpdates ?? h.encodedFrames ?? h.fps) > 1 || h.queueDrops > 0, !document.hidden)) this.refreshPicture(false);
       this.stats.picture = h.sourceUpdates === 0 && this.picture.state === 'moving' ? 'quiet' : this.picture.state;
+      // Automatic H.264 fallback: if connected >3.5 s on H.265/AV1 with <=1 decoded frame
+      // (or decoder stalled without producing usable picture dimensions), switch to universal H.264.
+      const activeCodec = (this.stats.codec || this.vstate?.codec || this.requestedCodecs[0] || 'H264').toUpperCase();
+      if (
+        !this.codecFallbackFired &&
+        !document.hidden &&
+        this.connectedAt > 0 &&
+        time - this.connectedAt >= 3500 &&
+        (this.totalFramesDecoded === 0 || (this.totalFramesDecoded <= 1 && !this.stats.res && (this.previousSample?.bytes || 0) > 20000)) &&
+        activeCodec !== 'H264' &&
+        this.requestedCodecs.some(c => c.toUpperCase() === 'H264')
+      ) {
+        this.codecFallbackFired = true;
+        this.fire('codec-fallback', { from: activeCodec, to: 'H264', reason: 'no-frames-decoded' });
+      }
     }
     if (this.autoSize && this.adaptation && this.vstate && h.fps != null && this.hostReportAt !== this.lastAdaptedReport) {
       this.lastAdaptedReport = this.hostReportAt;

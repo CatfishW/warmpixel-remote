@@ -203,7 +203,16 @@ export function TouchLayer(props: TouchProps) {
       const id = e.pointerId;
       routes.set(id, { t: { move: (ev) => pad.move(ev), up: (ev) => pad.up(ev), cancel: () => pad.cancel(id) }, kind: 'bg' });
     };
-    const move = (e: PointerEvent) => routes.get(e.pointerId)?.t.move?.(e);
+    const move = (e: PointerEvent) => {
+      const r = routes.get(e.pointerId);
+      if (!r?.t.move) return;
+      const list = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
+      if (list && list.length > 1) {
+        for (let i = 0; i < list.length; i++) r.t.move(list[i]);
+      } else {
+        r.t.move(e);
+      }
+    };
     const up = (e: PointerEvent) => {
       const r = routes.get(e.pointerId);
       if (!r) return;

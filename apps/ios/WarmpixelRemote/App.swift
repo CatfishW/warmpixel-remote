@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import WebKit
 
@@ -5,6 +6,8 @@ import WebKit
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? AVAudioSession.sharedInstance().setActive(true)
         let w = UIWindow(frame: UIScreen.main.bounds)
         w.rootViewController = WebController()
         w.makeKeyAndVisible()
@@ -19,10 +22,13 @@ final class WebController: UIViewController, WKScriptMessageHandler, WKUIDelegat
     private var web: WKWebView!
     private var server: LocalServer?
     private var immersive = false
+    private let haptic = UIImpactFeedbackGenerator(style: .light)
+    private let paperBg = UIColor(red: 0.953, green: 0.918, blue: 0.847, alpha: 1)
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.953, green: 0.918, blue: 0.847, alpha: 1)
+        view.backgroundColor = paperBg
+        haptic.prepare()
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
@@ -41,12 +47,20 @@ final class WebController: UIViewController, WKScriptMessageHandler, WKUIDelegat
         if #available(iOS 16.4, *) { web.isInspectable = true }
         #endif
         view.addSubview(web)
+        NotificationCenter.default.addObserver(self, selector: #selector(appBecameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         let root = Bundle.main.resourceURL!.appendingPathComponent("web")
         let s = LocalServer(root: root)
         server = s
         s.start { [weak self] port in
             self?.web.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
         }
+    }
+
+    @objc private func appBecameActive() {
+        guard immersive else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        // Resume inline WebRTC <video> playback after returning from background/Control Center.
+        web.evaluateJavaScript("document.querySelectorAll('video').forEach(v=>{if(v.paused)v.play().catch(()=>{})})", completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -62,10 +76,16 @@ final class WebController: UIViewController, WKScriptMessageHandler, WKUIDelegat
             let on = (m["on"] as? Bool) ?? false
             UIApplication.shared.isIdleTimerDisabled = on
             immersive = on
+            // Avoid alpha compositing over the whole screen during high-FPS video playback.
+            view.backgroundColor = on ? .black : paperBg
+            web.backgroundColor = on ? .black : .clear
+            web.isOpaque = on
             setNeedsStatusBarAppearanceUpdate()
             setNeedsUpdateOfHomeIndicatorAutoHidden()
+            setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         case "haptic":
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            haptic.impactOccurred()
+            haptic.prepare()
         default: break
         }
     }

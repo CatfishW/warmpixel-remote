@@ -127,6 +127,10 @@ func (g mediaGenerator) AllocatePacketConn(network string, port int) (net.Packet
 	if err != nil {
 		return nil, nil, err
 	}
+	if uc, ok := pc.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(4 << 20)
+		_ = uc.SetWriteBuffer(4 << 20)
+	}
 	return &mediaSocket{PacketConn: pc, self: g.RelayAddress, min: int(g.MinPort), max: int(g.MaxPort)}, a, nil
 }
 
@@ -197,6 +201,9 @@ func (l *turnListener) Accept() (net.Conn, error) {
 		c, e := l.Listener.Accept()
 		if e != nil {
 			return nil, e
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
 		}
 		ip := addrIP(c.RemoteAddr())
 		l.mu.Lock()
