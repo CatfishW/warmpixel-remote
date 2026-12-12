@@ -128,8 +128,8 @@ func (g mediaGenerator) AllocatePacketConn(network string, port int) (net.Packet
 		return nil, nil, err
 	}
 	if uc, ok := pc.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(4 << 20)
-		_ = uc.SetWriteBuffer(4 << 20)
+		_ = uc.SetReadBuffer(8 << 20)
+		_ = uc.SetWriteBuffer(8 << 20)
 	}
 	return &mediaSocket{PacketConn: pc, self: g.RelayAddress, min: int(g.MinPort), max: int(g.MaxPort)}, a, nil
 }
@@ -147,7 +147,22 @@ func (c *mediaSocket) WriteTo(p []byte, dest net.Addr) (int, error) {
 	if !ok || peer.Port < 1024 || !publicRelayPeer(peer.IP) || (peer.IP.Equal(c.self) && (peer.Port < c.min || peer.Port > c.max)) {
 		return 0, errors.New("relay destination denied")
 	}
+	// Same-node relay-to-relay traffic hairpins directly over loopback so nodes
+	// behind residential NAT never depend on router NAT hairpinning and save a hop.
+	if peer.IP.Equal(c.self) && peer.Port >= c.min && peer.Port <= c.max {
+		return c.PacketConn.WriteTo(p, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: peer.Port})
+	}
 	return c.PacketConn.WriteTo(p, dest)
+}
+
+func (c *mediaSocket) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, src, err := c.PacketConn.ReadFrom(p)
+	if err == nil {
+		if u, ok := src.(*net.UDPAddr); ok && u.IP.IsLoopback() && u.Port >= c.min && u.Port <= c.max {
+			src = &net.UDPAddr{IP: c.self, Port: u.Port}
+		}
+	}
+	return n, src, err
 }
 
 type turnIngress struct {
@@ -204,6 +219,8 @@ func (l *turnListener) Accept() (net.Conn, error) {
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(4 << 20)
+			_ = tc.SetWriteBuffer(4 << 20)
 		}
 		ip := addrIP(c.RemoteAddr())
 		l.mu.Lock()

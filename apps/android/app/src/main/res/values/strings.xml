@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_label">Warmpixel Remote 远程控制</string>
+    <string name="accessibility_desc">允许已授权的电脑或手机通过 Warmpixel Remote 远程操控本机屏幕、输入文字与执行系统导航。</string>
+</resources>

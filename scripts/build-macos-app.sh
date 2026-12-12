@@ -33,6 +33,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Warmpixel Remote 需要在局域网内直连同 Wi-Fi 下的电脑与手机，实现超低延迟 P2P 远控。</string>
+  <key>NSBonjourServices</key><array><string>_mdns._udp</string></array>
   <key>NSMicrophoneUsageDescription</key><string>Warmpixel Remote 需要麦克风以支持远程语音。</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>com.warmpixel.remote</string><key>CFBundleURLSchemes</key><array><string>warmpixel</string></array></dict></array>

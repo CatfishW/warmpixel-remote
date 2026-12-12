@@ -614,10 +614,10 @@ static void cursor_tick(cursor_watch *c) {
 	ci.cbSize = sizeof ci;
 	if (!GetCursorInfo(&ci)) return;
 	if (!(ci.flags & CURSOR_SHOWING) || !ci.hCursor || ci.hCursor == c->last) return;
-	c->last = ci.hCursor;
 	int w = 0, h = 0, hx = 0, hy = 0;
 	uint8_t *rgba = cursor_to_rgba(ci.hCursor, &w, &h, &hx, &hy);
 	if (!rgba) return;
+	c->last = ci.hCursor;
 	uint64_t hs = fnv64(rgba, (size_t)w * h * 4, 1469598103934665603ULL);
 	hs ^= ((uint64_t)(uint32_t)hx << 32) ^ ((uint64_t)(uint32_t)hy << 16) ^ ((uint64_t)w << 8) ^ (uint64_t)h;
 	if (hs != c->last_hash) {
@@ -1125,10 +1125,19 @@ static uint8_t g_keys[512]; // scancode | 0x100 for extended; 0x1FF = Pause (VK)
 static uint8_t g_btns;      // bit per button 0..4
 static double g_wacc_x, g_wacc_y;
 
+// The input worker is shared by all controllers. Count failures without
+// recording keys, pointer positions or the foreground window title.
+static volatile LONG g_input_failures;
+uint32_t wpr_input_failures(void) {
+	return (uint32_t)InterlockedCompareExchange(&g_input_failures, 0, 0);
+}
+
 static void send_inputs(INPUT *in, UINT n) {
 	if (!n) return;
 	UINT r = SendInput(n, in, sizeof(INPUT));
-	if (r < n && wpr_attach_input_desktop()) SendInput(n - r, in + r, sizeof(INPUT));
+	if (r < n && wpr_attach_input_desktop()) r += SendInput(n - r, in + r, sizeof(INPUT));
+	// UIPI can reject SendInput without a useful GetLastError value.
+	if (r < n) InterlockedIncrement(&g_input_failures);
 }
 
 static void key_input(INPUT *in, uint32_t code, int down) {
@@ -1360,14 +1369,24 @@ static BOOL CALLBACK in_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
 	(void)param;
 	(void)ctx;
 	g_inq_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!g_inq_evt) return FALSE;
 	HANDLE t = CreateThread(NULL, 0, input_thread, NULL, 0, NULL);
-	if (t) CloseHandle(t);
+	if (!t) {
+		CloseHandle(g_inq_evt);
+		g_inq_evt = NULL;
+		return FALSE; // Let the next input retry initialization.
+	}
+	CloseHandle(t);
 	return TRUE;
 }
 
 static void in_push(in_ev *e) {
 	wpr_ensure_init();
-	InitOnceExecuteOnce(&g_in_once, in_once_cb, NULL, NULL);
+	if (!InitOnceExecuteOnce(&g_in_once, in_once_cb, NULL, NULL)) {
+		InterlockedIncrement(&g_input_failures);
+		free(e->text);
+		return;
+	}
 	int ok = 0;
 	AcquireSRWLockExclusive(&g_inq_lock);
 	if (g_inq_n < INQ) {
@@ -1377,6 +1396,7 @@ static void in_push(in_ev *e) {
 	}
 	ReleaseSRWLockExclusive(&g_inq_lock);
 	if (!ok) {
+		InterlockedIncrement(&g_input_failures);
 		free(e->text);
 		return;
 	}
@@ -2112,6 +2132,200 @@ int wpr_clip_set_png(const uint8_t *png, int len) {
 	}
 	CloseClipboard();
 	return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive host display resolution matching (UU-Remote style fullscreen fit)
+
+typedef struct {
+	int used;
+	WCHAR dev[32];
+	DEVMODEW orig;
+} saved_disp_mode;
+
+static SRWLOCK g_mode_lock = SRWLOCK_INIT;
+static saved_disp_mode g_saved_modes[8];
+static int g_mode_atexit = 0;
+
+void wpr_restore_display_modes(void) {
+	AcquireSRWLockExclusive(&g_mode_lock);
+	for (int i = 0; i < 8; i++) {
+		if (!g_saved_modes[i].used) continue;
+		DEVMODEW dm = g_saved_modes[i].orig;
+		dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+		ChangeDisplaySettingsExW(g_saved_modes[i].dev, &dm, NULL, 0, NULL);
+		g_saved_modes[i].used = 0;
+	}
+	ReleaseSRWLockExclusive(&g_mode_lock);
+	// Bust the output rectangle cache so mouse coordinates track the restored desktop immediately.
+	AcquireSRWLockExclusive(&g_outs_lock);
+	g_outs_n = 0;
+	ReleaseSRWLockExclusive(&g_outs_lock);
+}
+
+static void wpr_restore_modes_atexit(void) { wpr_restore_display_modes(); }
+
+static double match_mode_score(DWORD w, DWORD h, DWORD hz, double tw, double th, double *out_err) {
+	double target_ar = tw / th;
+	double ar = (double)w / (double)h;
+	double err = fabs(ar - target_ar) / target_ar;
+	if (out_err) *out_err = err;
+	double kx = tw / (double)w;
+	double ky = th / (double)h;
+	double fit_k = kx < ky ? kx : ky;
+	double upscale = 0.0;
+	if (fit_k > 1.0) {
+		double capped = fit_k < 1.38 ? fit_k : 1.38;
+		upscale = (capped - 1.0) + (fit_k > 1.38 ? (fit_k - 1.38) * 0.3 : 0.0);
+	}
+	double downscale = fit_k < 1.0 ? (1.0 - fit_k) : 0.0;
+	double hz_bonus = hz >= 120 ? -0.025 : (hz >= 60 ? -0.015 : 0.0);
+	return err * 1.85 + upscale * 1.9 + downscale * 0.15 + hz_bonus;
+}
+
+int wpr_match_display_mode(uint32_t display_id, int target_w, int target_h) {
+	if (target_w < 320 || target_h < 240) return 0;
+	wpr_output_info outs[16];
+	int n = wpr_enum_outputs(outs, 16);
+	WCHAR dev[32] = {0};
+	for (int i = 0; i < n; i++) {
+		if (outs[i].id == display_id) {
+			lstrcpynW(dev, outs[i].dev, 32);
+			break;
+		}
+	}
+	if (!dev[0]) return 0;
+
+	DEVMODEW cur;
+	ZeroMemory(&cur, sizeof cur);
+	cur.dmSize = sizeof cur;
+	if (!EnumDisplaySettingsExW(dev, ENUM_CURRENT_SETTINGS, &cur, 0) || cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0)
+		return 0;
+
+	// Save the true native mode once before switching so we always evaluate against and restore it cleanly.
+	DEVMODEW native_mode = cur;
+	int has_saved = 0;
+	AcquireSRWLockExclusive(&g_mode_lock);
+	if (!g_mode_atexit) {
+		g_mode_atexit = 1;
+		atexit(wpr_restore_modes_atexit);
+	}
+	int slot = -1;
+	for (int i = 0; i < 8; i++) {
+		if (g_saved_modes[i].used && wcscmp(g_saved_modes[i].dev, dev) == 0) {
+			slot = i;
+			native_mode = g_saved_modes[i].orig;
+			has_saved = 1;
+			break;
+		}
+		if (!g_saved_modes[i].used && slot < 0) slot = i;
+	}
+	ReleaseSRWLockExclusive(&g_mode_lock);
+
+	double tw = (double)target_w;
+	double th = (double)target_h;
+	double target_ar = tw / th;
+	double native_err = 0.0;
+	double native_score = match_mode_score(native_mode.dmPelsWidth, native_mode.dmPelsHeight, native_mode.dmDisplayFrequency, tw, th, &native_err);
+
+	// Never overdrive monitor refresh rate above its native mode (e.g. keep <= 144 Hz, never jump to 165 Hz).
+	DWORD max_hz = native_mode.dmDisplayFrequency == 59 ? 60
+	             : (native_mode.dmDisplayFrequency >= 50 ? native_mode.dmDisplayFrequency : 60);
+	// Prevent blurry low-resolution downgrades (e.g. never drop a 3440x1440 monitor to 1280x768).
+	double min_h_d = fmin((double)native_mode.dmPelsHeight * 0.72, th * 0.72);
+	DWORD min_h = min_h_d > 0.0 ? (DWORD)min_h_d : 720;
+	if (native_mode.dmPelsHeight >= 1440 && min_h < 1050) min_h = 1050;
+	if (min_h < 720) min_h = 720;
+
+	DEVMODEW best;
+	ZeroMemory(&best, sizeof best);
+	int have_best = 0;
+	double best_err = native_err;
+	double best_score = 1e9;
+
+	if (native_err >= 0.06) {
+		DEVMODEW dm;
+		for (DWORD i = 0;; i++) {
+			ZeroMemory(&dm, sizeof dm);
+			dm.dmSize = sizeof dm;
+			if (!EnumDisplaySettingsExW(dev, i, &dm, 0)) break;
+			if (dm.dmBitsPerPel != native_mode.dmBitsPerPel) continue;
+			if (dm.dmDisplayOrientation != native_mode.dmDisplayOrientation) continue;
+			if (dm.dmPelsWidth < 1280 || dm.dmPelsHeight < min_h) continue;
+			if (dm.dmPelsWidth > native_mode.dmPelsWidth || dm.dmPelsHeight > native_mode.dmPelsHeight) continue;
+			if (dm.dmDisplayFrequency < 50 || dm.dmDisplayFrequency > max_hz) continue;
+			double ar = (double)dm.dmPelsWidth / (double)dm.dmPelsHeight;
+			// Never choose a 4:3 mode (e.g. 1920x1440) for a 16:10 / 16:9 / 3:2 widescreen client.
+			if (target_ar >= 1.50 && ar < 1.45) continue;
+			double err = 0.0;
+			double score = match_mode_score(dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, tw, th, &err);
+			if (err >= native_err - 0.05 || err > 0.17) continue;
+			if (score >= native_score - 0.06) continue;
+			if (!have_best || score < best_score || (fabs(score - best_score) < 0.015 && dm.dmDisplayFrequency > best.dmDisplayFrequency)) {
+				best = dm;
+				best_err = err;
+				best_score = score;
+				have_best = 1;
+			}
+		}
+	}
+
+	if (!have_best) {
+		if (has_saved && (cur.dmPelsWidth != native_mode.dmPelsWidth || cur.dmPelsHeight != native_mode.dmPelsHeight ||
+		                  cur.dmDisplayFrequency != native_mode.dmDisplayFrequency)) {
+			DEVMODEW restore = native_mode;
+			restore.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+			if (ChangeDisplaySettingsExW(dev, &restore, NULL, 0, NULL) == DISP_CHANGE_SUCCESSFUL) {
+				AcquireSRWLockExclusive(&g_mode_lock);
+				for (int i = 0; i < 8; i++) {
+					if (g_saved_modes[i].used && wcscmp(g_saved_modes[i].dev, dev) == 0) {
+						g_saved_modes[i].used = 0;
+						break;
+					}
+				}
+				ReleaseSRWLockExclusive(&g_mode_lock);
+				WPR_DBG("display: restored native %ls %lux%lu@%lu", dev, restore.dmPelsWidth, restore.dmPelsHeight,
+				        restore.dmDisplayFrequency);
+				AcquireSRWLockExclusive(&g_outs_lock);
+				g_outs_n = 0;
+				ReleaseSRWLockExclusive(&g_outs_lock);
+				return 1;
+			}
+		}
+		return 0;
+	}
+
+	if (best.dmPelsWidth == cur.dmPelsWidth && best.dmPelsHeight == cur.dmPelsHeight &&
+	    best.dmDisplayFrequency == cur.dmDisplayFrequency)
+		return 0;
+
+	int claimed_slot = -1;
+	AcquireSRWLockExclusive(&g_mode_lock);
+	if (!has_saved && slot >= 0 && !g_saved_modes[slot].used) {
+		g_saved_modes[slot].used = 1;
+		lstrcpynW(g_saved_modes[slot].dev, dev, 32);
+		g_saved_modes[slot].orig = native_mode;
+		claimed_slot = slot;
+	}
+	ReleaseSRWLockExclusive(&g_mode_lock);
+
+	best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+	LONG r = ChangeDisplaySettingsExW(dev, &best, NULL, CDS_FULLSCREEN, NULL);
+	if (r != DISP_CHANGE_SUCCESSFUL) {
+		if (claimed_slot >= 0) {
+			AcquireSRWLockExclusive(&g_mode_lock);
+			g_saved_modes[claimed_slot].used = 0;
+			ReleaseSRWLockExclusive(&g_mode_lock);
+		}
+		return 0;
+	}
+
+	WPR_DBG("display: matched %ls %lux%lu@%lu (native err %.3f -> %.3f, score %.3f -> %.3f)", dev, best.dmPelsWidth,
+	        best.dmPelsHeight, best.dmDisplayFrequency, native_err, best_err, native_score, best_score);
+	AcquireSRWLockExclusive(&g_outs_lock);
+	g_outs_n = 0;
+	ReleaseSRWLockExclusive(&g_outs_lock);
+	return 1;
 }
 
 void wpr_free(void *p) { free(p); }

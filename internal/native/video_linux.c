@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // video_linux.c — X11 screen capture + FFmpeg encode for native.h (Linux).
 //
 // Pipeline (one dedicated thread per session, one X connection per session):
@@ -52,7 +54,9 @@ typedef struct {
 	enum AVPixelFormat sw_fmt;
 	AVFrame *hw;
 	AVPacket *pkt;
-	int dyn_rate; // live bitrate change supported by the libavcodec wrapper
+	int dyn_rate;   // live bitrate change supported by the libavcodec wrapper
+	int direct_rgb; // encoder consumes source BGR0/RGB0 directly (no CPU sws_scale)
+	int variant;    // working enc_try variant (low_power / direct_rgb / legacy)
 	int w, h, fps, gop, kbps;
 	char dev[64];
 } wenc;
@@ -83,12 +87,14 @@ static int env_int(const char *k, int def) {
 
 static void rate_apply(AVCodecContext *c, int kbps, int fps) {
 	int64_t bps = (int64_t)kbps * 1000;
-	// VBV of ~3 frames (WPR_VBV_MS overrides): a frame never needs more than a few frame
-	// intervals of link time, so the network queue stays short. Keyframes start a little
-	// soft and sharpen over the next P-frames.
+	// Floor VBV at >= 200 ms (250 ms default, or >= 3 frames at low FPS; WPR_VBV_MS overrides):
+	// avoids tiny 12.5-25 ms VBV windows at 120-240 Hz that crush IDR and desktop text sharpness.
+	int f = fps > 0 ? fps : 60;
 	int ms = env_int("WPR_VBV_MS", 0);
-	int64_t vbv = ms > 0 ? bps * ms / 1000 : bps * 2 / (fps > 0 ? fps : 60);
-	if (vbv < 32768) vbv = 32768;
+	int64_t by_ms = bps * (ms > 0 ? ms : 250) / 1000;
+	int64_t by_frames = bps * 3 / f;
+	int64_t vbv = ms > 0 ? by_ms : (by_ms > by_frames ? by_ms : by_frames);
+	if (vbv < 262144) vbv = 262144;
 	if (vbv > INT_MAX) vbv = INT_MAX;
 	c->bit_rate = bps;
 	c->rc_max_rate = bps;
@@ -107,15 +113,11 @@ static void enc_close(wenc *e) {
 	av_packet_free(&e->pkt);
 }
 
-static const char *x264_preset(int w, int h, int fps) {
+static const char *x264_preset(void) {
 	const char *p = getenv("WPR_X264_PRESET");
 	if (p && *p) return p;
-	// superfast keeps CABAC + deblocking (much better text quality per bit) and is still
-	// a few ms per 1080p frame on a modern 8-thread CPU; above that load use ultrafast.
-	double load = (double)w * h * fps;
-	if (load <= 1920.0 * 1080 * 60 && wprx_ncpu() >= 8) return "superfast";
-	if (load <= 1920.0 * 1080 * 30 && wprx_ncpu() >= 4) return "superfast";
-	return "ultrafast";
+	// Keep CABAC + deblocking (superfast instead of ultrafast) for crisp desktop text.
+	return "superfast";
 }
 
 static int sw_threads(void) {
@@ -125,15 +127,36 @@ static int sw_threads(void) {
 	return n >= 8 ? 8 : (n > 1 ? n : 1);
 }
 
-// variant: nvenc 1 = legacy preset names (old drivers / SDKs)
+static int codec_supports_fmt(const AVCodec *cd, enum AVPixelFormat fmt) {
+	if (fmt == AV_PIX_FMT_NONE) return 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	const enum AVPixelFormat *fmts = NULL;
+	int n = 0;
+	if (avcodec_get_supported_config(NULL, cd, AV_CODEC_CONFIG_PIX_FORMAT, 0, (const void **)&fmts, &n) >= 0 && fmts) {
+		for (int i = 0; i < n; i++)
+			if (fmts[i] == fmt) return 1;
+	}
+	return 0;
+#else
+	if (!cd->pix_fmts) return 0;
+	for (const enum AVPixelFormat *p = cd->pix_fmts; *p != AV_PIX_FMT_NONE; p++)
+		if (*p == fmt) return 1;
+	return 0;
+#endif
+}
+
+// variant:
+//   nvenc: bit 0 = legacy preset names (old drivers / SDKs), bit 1 = direct RGB input (GPU convert)
+//   vaapi: bit 0 = standard entrypoint (skip low_power=1 fallback)
 static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w, int h, int fps, int kbps, int gop,
-                   int variant) {
+                   enum AVPixelFormat direct_fmt, int variant) {
 	const AVCodec *cd = avcodec_find_encoder_by_name(name);
 	if (!cd || cd->id != k_ids[codec]) return -1;
 	memset(e, 0, sizeof(*e));
 	e->name = cd->name;
 	e->kind = kind_of(name);
 	e->codec = codec;
+	e->variant = variant;
 	e->w = w;
 	e->h = h;
 	e->fps = fps;
@@ -159,7 +182,7 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 	c->time_base = (AVRational){1, 1000000};
 	c->framerate = (AVRational){fps, 1};
 	c->max_b_frames = 0;
-	c->gop_size = gop > 0 ? gop : (e->kind == K_QSV ? 0x7FFF : INT_MAX); // keyframes on demand only
+	c->gop_size = gop > 0 ? gop : ((e->kind == K_QSV || e->kind == K_VAAPI) ? INT16_MAX : INT_MAX); // keyframes on demand only
 	c->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER; // in-band SPS/PPS(/VPS) before every IDR
 	c->color_primaries = AVCOL_PRI_BT709;
 	c->color_trc = AVCOL_TRC_BT709;
@@ -169,10 +192,22 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 	char tmp[32];
 	switch (e->kind) {
 	case K_NVENC:
-		e->sw_fmt = c->pix_fmt = AV_PIX_FMT_NV12;
-		if (variant == 0) {
-			opt(c, "preset", "p1");
+		if ((variant & 2) && direct_fmt != AV_PIX_FMT_NONE && !getenv("WPR_NO_DIRECT_RGB") &&
+		    (direct_fmt == AV_PIX_FMT_BGR0 || direct_fmt == AV_PIX_FMT_0RGB || direct_fmt == AV_PIX_FMT_RGB0) &&
+		    codec_supports_fmt(cd, direct_fmt)) {
+			e->sw_fmt = c->pix_fmt = direct_fmt;
+			e->direct_rgb = 1;
+		} else {
+			e->sw_fmt = c->pix_fmt = AV_PIX_FMT_NV12;
+		}
+		if ((variant & 1) == 0) {
+			const char *nv_preset = getenv("WPR_NVENC_PRESET");
+			if (!nv_preset || !*nv_preset)
+				nv_preset = ((int64_t)w * h <= 1920LL * 1080) ? "p4" : "p3";
+			opt(c, "preset", nv_preset);
 			opt(c, "tune", "ull");
+			opt(c, "multipass", "qres");
+			opt(c, "spatial-aq", "1");
 		} else {
 			opt(c, "preset", "llhp");
 		}
@@ -184,7 +219,6 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 		opt(c, "rc-lookahead", "0");
 		opt(c, "refs", "1");
 		if (codec != WPR_CODEC_AV1) opt(c, "b_ref_mode", "disabled");
-		if (variant == 0) opt(c, "multipass", "disabled");
 		e->dyn_rate = 1; // NvEncReconfigureEncoder on bit_rate change
 		break;
 	case K_VAAPI:
@@ -193,7 +227,12 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 		c->hw_frames_ctx = av_buffer_ref(e->hwfr);
 		opt(c, "rc_mode", "CBR");
 		opt(c, "async_depth", "1");
-		if (getenv("WPR_VAAPI_LOWPOWER")) opt(c, "low_power", "1");
+		if (codec != WPR_CODEC_AV1) opt(c, "sei", "0");
+		if (gop <= 0) {
+			snprintf(tmp, sizeof tmp, "%d", INT_MAX);
+			opt(c, "idr_interval", tmp);
+		}
+		if ((variant & 1) == 0) opt(c, "low_power", "1");
 		break;
 	case K_QSV:
 		e->sw_fmt = c->pix_fmt = AV_PIX_FMT_NV12;
@@ -206,7 +245,7 @@ static int enc_try(wenc *e, const char *name, const char *dev, int codec, int w,
 		break;
 	case K_X264:
 		e->sw_fmt = c->pix_fmt = AV_PIX_FMT_YUV420P;
-		opt(c, "preset", x264_preset(w, h, fps));
+		opt(c, "preset", x264_preset());
 		opt(c, "tune", "zerolatency"); // no lookahead, no B-frames, sliced threads, no VFR delay
 		opt(c, "forced-idr", "1");
 		opt(c, "x264-params", "scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:sliced-threads=1");
@@ -261,8 +300,8 @@ static const char *kind_label(int k) {
 }
 
 // Opens the first encoder that works for `codec`. WPR_ENCODER=<ffmpeg encoder name> is tried first.
-static int enc_open_best(wenc *e, int codec, int w, int h, int fps, int kbps, int gop, int quiet, char *why,
-                         size_t whylen) {
+static int enc_open_best(wenc *e, int codec, int w, int h, int fps, int kbps, int gop, enum AVPixelFormat direct_fmt,
+                         int quiet, char *why, size_t whylen) {
 	pthread_once(&g_av_once, av_init_once);
 	const char *order[12];
 	int n = 0;
@@ -277,17 +316,28 @@ static int enc_open_best(wenc *e, int codec, int w, int h, int fps, int kbps, in
 		int ok = -1;
 		if (k == K_VAAPI) {
 			if (ndev < 0) ndev = render_nodes(devs, 8);
-			for (int d = 0; d < ndev && ok != 0; d++) ok = enc_try(e, order[i], devs[d], codec, w, h, fps, kbps, gop, 0);
+			const char *lp_env = getenv("WPR_VAAPI_LOWPOWER");
+			int no_lp = getenv("WPR_VAAPI_NO_LOWPOWER") != NULL || (lp_env && *lp_env && atoi(lp_env) == 0);
+			for (int d = 0; d < ndev && ok != 0; d++) {
+				if (!no_lp) ok = enc_try(e, order[i], devs[d], codec, w, h, fps, kbps, gop, AV_PIX_FMT_NONE, 0);
+				if (ok != 0) ok = enc_try(e, order[i], devs[d], codec, w, h, fps, kbps, gop, AV_PIX_FMT_NONE, 1);
+			}
 		} else if (k == K_NVENC) {
-			ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, 0);
-			if (ok != 0 && codec != WPR_CODEC_AV1) ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, 1);
+			// When unscaled, prefer direct RGB/BGR0 input so NVENC converts colour on the GPU (0 ms CPU sws_scale).
+			if (direct_fmt != AV_PIX_FMT_NONE)
+				ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, direct_fmt, 2);
+			if (ok != 0)
+				ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, AV_PIX_FMT_NONE, 0);
+			if (ok != 0 && codec != WPR_CODEC_AV1)
+				ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, AV_PIX_FMT_NONE, 1);
 		} else {
-			ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, 0);
+			ok = enc_try(e, order[i], NULL, codec, w, h, fps, kbps, gop, AV_PIX_FMT_NONE, 0);
 		}
 		if (ok == 0) {
 			if (!quiet)
-				WDBG("encoder %s (%s%s%s) %dx%d@%d %d kbps gop=%s dynamic-bitrate=%d\n", e->name, kind_label(e->kind),
-				     e->dev[0] ? " " : "", e->dev, w, h, fps, kbps, gop > 0 ? "fixed" : "on-demand", e->dyn_rate);
+				WDBG("encoder %s (%s%s%s) %dx%d@%d %d kbps fmt=%s gop=%s dynamic-bitrate=%d\n", e->name, kind_label(e->kind),
+				     e->dev[0] ? " " : "", e->dev, w, h, fps, kbps, av_get_pix_fmt_name(e->sw_fmt),
+				     gop > 0 ? "fixed" : "on-demand", e->dyn_rate);
 			return 0;
 		}
 		if (!quiet) WDBG("encoder %s unavailable\n", order[i]);
@@ -307,7 +357,7 @@ int wpr_codec_supported(int codec) {
 	pthread_mutex_lock(&g_probe_mu);
 	if (g_probe[codec] < 0) {
 		wenc e;
-		g_probe[codec] = enc_open_best(&e, codec, 1280, 720, 60, 8000, 0, 1, NULL, 0) == 0;
+		g_probe[codec] = enc_open_best(&e, codec, 1280, 720, 60, 8000, 0, AV_PIX_FMT_NONE, 1, NULL, 0) == 0;
 		if (g_probe[codec]) {
 			WDBG("codec %s: %s\n", codec == 1 ? "HEVC" : "AV1", e.name);
 			enc_close(&e);
@@ -364,7 +414,8 @@ typedef struct vsess {
 	// convert + encode
 	struct SwsContext *sws;
 	int sws_threaded;
- AVFrame *sources[2]; // one header per XShm image, reused until geometry changes
+	int dirty_y0, dirty_y1; // accumulated dirty row bounds since last convert()
+	AVFrame *sources[2]; // one header per XShm image, reused until geometry changes
 	AVFrame *frame;
 	int have_frame;
 	wenc enc;
@@ -668,14 +719,28 @@ static void noop_free(void *opaque, uint8_t *data) {
 	(void)data;
 }
 
+static void dirty_mark(vsess *s, int y0, int y1) {
+	if (y0 < 0) y0 = 0;
+	if (y1 > s->ch) y1 = s->ch;
+	if (y1 <= y0) return;
+	if (s->dirty_y1 <= s->dirty_y0) {
+		s->dirty_y0 = y0;
+		s->dirty_y1 = y1;
+	} else {
+		if (y0 < s->dirty_y0) s->dirty_y0 = y0;
+		if (y1 > s->dirty_y1) s->dirty_y1 = y1;
+	}
+}
+
 static int sws_make(vsess *s) {
 	int scaled = s->cw != s->ow || s->ch != s->oh;
 	int threads = env_int("WPR_SWS_THREADS", 0);
-	if (threads <= 0) { // ~one thread per quarter of a 1080p frame, at most half the cores, max 8
-		int cap = wprx_ncpu() / 2;
-		threads = (s->cw * s->ch + 518399) / 518400;
+	if (threads <= 0) { // scale threads generously on large/ultrawide displays to stay well under 1 frame
+		int ncpu = wprx_ncpu();
+		int cap = ncpu >= 4 ? (ncpu * 3 / 4) : ncpu;
+		threads = (int)(((int64_t)s->cw * s->ch + 388799) / 388800);
 		if (threads > cap) threads = cap;
-		if (threads > 8) threads = 8;
+		if (threads > 12) threads = 12;
 		if (threads < 1) threads = 1;
 	}
 	struct SwsContext *c = sws_alloc_context();
@@ -686,10 +751,23 @@ static int sws_make(vsess *s) {
 	av_opt_set_int(c, "dstw", s->ow, 0);
 	av_opt_set_int(c, "dsth", s->oh, 0);
 	av_opt_set_int(c, "dst_format", s->enc.sw_fmt, 0);
-	// Shrinking: area averaging keeps text crisp (bilinear aliases thin strokes);
-	// enlarging: bicubic. Unscaled frames only convert colour.
-	int down = s->ow < s->cw || s->oh < s->ch;
-	av_opt_set_int(c, "sws_flags", scaled ? (down ? SWS_AREA : SWS_BICUBIC) : SWS_POINT, 0);
+	// SWS_BICUBIC preserves crisp desktop text edges when scaling (multi-threaded on FFmpeg >= 5),
+	// avoiding the noticeable blur of SWS_FAST_BILINEAR; unscaled frames keep 1:1 SWS_POINT or GPU direct_rgb.
+	int flags = SWS_POINT;
+	const char *flag_name = "unscaled";
+	if (scaled) {
+		if (getenv("WPR_SWS_AREA")) {
+			flags = SWS_AREA;
+			flag_name = "area";
+		} else if (getenv("WPR_SWS_FAST")) {
+			flags = SWS_BILINEAR;
+			flag_name = "bilinear";
+		} else {
+			flags = SWS_BICUBIC;
+			flag_name = "bicubic";
+		}
+	}
+	av_opt_set_int(c, "sws_flags", flags, 0);
 	av_opt_set_int(c, "src_range", 1, 0);
 	av_opt_set_int(c, "dst_range", 0, 0);
 #if LIBSWSCALE_VERSION_MAJOR >= 6
@@ -706,43 +784,85 @@ static int sws_make(vsess *s) {
 	sws_setColorspaceDetails(c, coef, 1, coef, 0, 0, 1 << 16, 1 << 16);
 	s->sws = c;
 	WDBG("convert %s %dx%d -> %s %dx%d (%s, %d threads)\n", av_get_pix_fmt_name(s->src_fmt), s->cw, s->ch,
-	     av_get_pix_fmt_name(s->enc.sw_fmt), s->ow, s->oh, scaled ? (s->ow < s->cw || s->oh < s->ch ? "area" : "bicubic") : "unscaled", s->sws_threaded ? threads : 1);
+	     av_get_pix_fmt_name(s->enc.sw_fmt), s->ow, s->oh, flag_name, s->sws_threaded ? threads : 1);
 	return 0;
 }
 
 static int convert(vsess *s) {
 	XImage *im = s->img[s->cur];
-	if (!s->sws && sws_make(s) < 0) return -1;
 	if (av_frame_make_writable(s->frame) < 0) return -1;
-	if (s->cfg.show_cursor) cursor_paint(s, im);
-	int rc;
-	if (s->sws_threaded) {
-		AVFrame *src = s->sources[s->cur];
-        if (!src) {
-        src = av_frame_alloc();
-		if (!src) { if (s->cfg.show_cursor) cursor_unpaint(s, im); return -1; }
-		src->format = s->src_fmt;
-		src->width = s->cw;
-		src->height = s->ch;
-		src->data[0] = (uint8_t *)im->data;
-		src->linesize[0] = im->bytes_per_line;
-		src->buf[0] = av_buffer_create((uint8_t *)im->data, (size_t)im->bytes_per_line * im->height, noop_free, NULL, 0);
-		src->color_range = AVCOL_RANGE_JPEG;
-            s->sources[s->cur] = src;
-        }
-#if LIBSWSCALE_VERSION_MAJOR >= 6
-		rc = src->buf[0] ? sws_scale_frame(s->sws, s->frame, src) : -1;
-#else
-		rc = -1;
-#endif
-		if (!src->buf[0]) av_frame_free(&s->sources[s->cur]);
+	int y0 = s->dirty_y0, y1 = s->dirty_y1;
+	if (!s->have_frame || y1 <= y0 || y0 < 0 || y1 > s->ch) {
+		y0 = 0;
+		y1 = s->ch;
+	}
+	if (s->cfg.show_cursor) {
+		cursor_paint(s, im);
+		if (s->sv_w > 0) {
+			if (s->sv_y < y0) y0 = s->sv_y;
+			if (s->sv_y + s->sv_h > y1) y1 = s->sv_y + s->sv_h;
+		}
+	}
+	int unscaled = s->cw == s->ow && s->ch == s->oh;
+	int rc = 0;
+	if (s->enc.direct_rgb && unscaled && s->src_fmt == s->enc.sw_fmt) {
+		// Direct BGR0/RGB0 into NVENC: GPU performs RGB->YUV conversion with zero CPU sws_scale.
+		size_t row_bytes = (size_t)s->ow * (size_t)(im->bits_per_pixel / 8);
+		int src_ls = im->bytes_per_line, dst_ls = s->frame->linesize[0];
+		if (row_bytes > (size_t)dst_ls) row_bytes = (size_t)dst_ls;
+		if (y0 == 0 && y1 == s->ch && src_ls == dst_ls) {
+			memcpy(s->frame->data[0], im->data, (size_t)s->ch * (size_t)dst_ls);
+		} else {
+			for (int y = y0; y < y1; y++)
+				memcpy(s->frame->data[0] + (size_t)y * dst_ls, im->data + (size_t)y * src_ls, row_bytes);
+		}
 	} else {
-		const uint8_t *sp[4] = {(const uint8_t *)im->data, NULL, NULL, NULL};
-		const int ss[4] = {im->bytes_per_line, 0, 0, 0};
-		rc = sws_scale(s->sws, sp, ss, 0, s->ch, s->frame->data, s->frame->linesize) > 0 ? 0 : -1;
+		if (!s->sws && sws_make(s) < 0) {
+			if (s->cfg.show_cursor) cursor_unpaint(s, im);
+			return -1;
+		}
+		int partial = unscaled && s->have_frame && (y1 - y0) < (s->ch * 3 / 4);
+		if (partial) {
+			int sy0 = y0 & ~1;
+			int sy1 = (y1 + 1) & ~1;
+			if (sy1 > s->ch) sy1 = s->ch & ~1;
+			if (sy1 > sy0) {
+				const uint8_t *sp[4] = {(const uint8_t *)im->data + (size_t)sy0 * im->bytes_per_line, NULL, NULL, NULL};
+				const int ss[4] = {im->bytes_per_line, 0, 0, 0};
+				rc = sws_scale(s->sws, sp, ss, sy0, sy1 - sy0, s->frame->data, s->frame->linesize) > 0 ? 0 : -1;
+			}
+		} else if (s->sws_threaded) {
+			AVFrame *src = s->sources[s->cur];
+			if (!src) {
+				src = av_frame_alloc();
+				if (!src) {
+					if (s->cfg.show_cursor) cursor_unpaint(s, im);
+					return -1;
+				}
+				src->format = s->src_fmt;
+				src->width = s->cw;
+				src->height = s->ch;
+				src->data[0] = (uint8_t *)im->data;
+				src->linesize[0] = im->bytes_per_line;
+				src->buf[0] = av_buffer_create((uint8_t *)im->data, (size_t)im->bytes_per_line * im->height, noop_free, NULL, 0);
+				src->color_range = AVCOL_RANGE_JPEG;
+				s->sources[s->cur] = src;
+			}
+#if LIBSWSCALE_VERSION_MAJOR >= 6
+			rc = src->buf[0] ? sws_scale_frame(s->sws, s->frame, src) : -1;
+#else
+			rc = -1;
+#endif
+			if (!src->buf[0]) av_frame_free(&s->sources[s->cur]);
+		} else {
+			const uint8_t *sp[4] = {(const uint8_t *)im->data, NULL, NULL, NULL};
+			const int ss[4] = {im->bytes_per_line, 0, 0, 0};
+			rc = sws_scale(s->sws, sp, ss, 0, s->ch, s->frame->data, s->frame->linesize) > 0 ? 0 : -1;
+		}
 	}
 	if (s->cfg.show_cursor) cursor_unpaint(s, im);
 	if (rc < 0) return -1;
+	s->dirty_y0 = s->dirty_y1 = 0;
 	s->have_frame = 1;
 	return 0;
 }
@@ -850,14 +970,21 @@ static void apply_bitrate(vsess *s) {
 		s->enc.kbps = kbps;
 		return;
 	}
-	// Encoders without live rate control: reopen (costs an IDR), at most every 3 s and
-	// only for changes of 20% or more; smaller wiggles are absorbed by the next big one.
+	// Encoders without live rate control (e.g. VAAPI): reopening costs an IDR, so use
+	// asymmetric hysteresis to avoid IDR storms on small BWE wiggles / brief ramps:
+	//   - steep congestion cut (>= 40% down): >= 3 s cooldown
+	//   - moderate cut (>= 25% down) or significant ramp (>= 35% up): >= 5 s cooldown
 	int64_t now = wpr_now_us();
-	int diff = abs(kbps - s->enc.kbps);
-	if (now - s->last_reopen < 3000000 || diff * 5 < s->enc.kbps) return;
+	int cur = s->enc.kbps;
+	int diff = abs(kbps - cur);
+	int down = kbps < cur;
+	int steep_cut = down && diff * 10 >= cur * 4;
+	int significant = down ? (diff * 4 >= cur) : (diff * 20 >= cur * 7);
+	int64_t cooldown = steep_cut ? 3000000 : 5000000;
+	if (!significant || now - s->last_reopen < cooldown) return;
 	wenc ne;
 	if (enc_try(&ne, s->enc.name, s->enc.dev[0] ? s->enc.dev : NULL, s->enc.codec, s->enc.w, s->enc.h, s->enc.fps, kbps,
-	            s->enc.gop, 0) == 0) {
+	            s->enc.gop, s->enc.direct_rgb ? s->src_fmt : AV_PIX_FMT_NONE, s->enc.variant) == 0) {
 		WDBG("bitrate %d -> %d kbps (encoder reopened)\n", s->enc.kbps, kbps);
 		enc_close(&s->enc);
 		s->enc = ne;
@@ -970,6 +1097,7 @@ static int verify(vsess *s) {
 		covered = band_covers(b, nb, first) && band_covers(b, nb, last);
 	}
 	s->cur = 1 - s->cur; // the full grab is the freshest frame
+	dirty_mark(s, first, last + 1);
 	if (covered) {
 		s->misses = 0;
 	} else if (++s->misses >= 2) {
@@ -1034,13 +1162,24 @@ static void *video_thread(void *arg) {
 			damage_discard(s);
 			failed = grab_rows(s, s->img[s->cur], 0, s->ch) < 0;
 			dirty = !failed;
-			if (!failed) need_full = 0;
+			if (!failed) {
+				dirty_mark(s, 0, s->ch);
+				need_full = 0;
+			}
 		} else if (tick && s->poll_mode) {
 			damage_discard(s);
 			XImage *o = img_other(s), *c = s->img[s->cur];
 			if (o && grab_rows(s, o, 0, s->ch) == 0) {
-				if (memcmp(o->data, c->data, (size_t)c->bytes_per_line * c->height)) {
+				size_t bpl = (size_t)c->bytes_per_line, rb = (size_t)s->cw * (size_t)(c->bits_per_pixel / 8);
+				int first = -1, last = -1;
+				for (int y = 0; y < s->ch; y++)
+					if (memcmp(o->data + y * bpl, c->data + y * bpl, rb)) {
+						if (first < 0) first = y;
+						last = y;
+					}
+				if (first >= 0) {
 					s->cur = 1 - s->cur;
+					dirty_mark(s, first, last + 1);
 					dirty = 1;
 				}
 			} else {
@@ -1049,15 +1188,35 @@ static void *video_thread(void *arg) {
 		} else if (tick) {
 			band b[64];
 			int nb = s->dmg_pending ? damage_bands(s, b, 64) : 0;
-            // Each grab crosses the X server. For fragmented motion, fetch the
-            // enclosing rows once instead of serializing many round trips.
-            if (nb > 4) { b[0].y1 = b[nb - 1].y1; nb = 1; }
-            for (int i = 0; i < nb && !failed; i++) failed = grab_rows(s, s->img[s->cur], b[i].y0, b[i].y1) < 0;
+			// Merge the closest adjacent band pair until <= 4 XShm grabs remain, instead of
+			// collapsing top+bottom updates into one full-screen PCIe readback.
+			while (nb > 4) {
+				int best = 0, best_gap = INT_MAX;
+				for (int i = 0; i + 1 < nb; i++) {
+					int gap = b[i + 1].y0 - b[i].y1;
+					if (gap < best_gap) {
+						best_gap = gap;
+						best = i;
+					}
+				}
+				b[best].y1 = b[best + 1].y1;
+				for (int i = best + 1; i + 1 < nb; i++) b[i] = b[i + 1];
+				nb--;
+			}
+			for (int i = 0; i < nb && !failed; i++) {
+				failed = grab_rows(s, s->img[s->cur], b[i].y0, b[i].y1) < 0;
+				if (!failed) dirty_mark(s, b[i].y0, b[i].y1);
+			}
 			if (nb > 0 && !failed) dirty = 1;
 			if (!failed && now - last_verify > 2000000) { // cheap insurance against blind XDamage
 				last_verify = now;
 				dirty |= verify(s);
 			}
+		}
+		if (cursor_dirty && s->cur_valid) {
+			int cy0 = s->cur_y - s->cur_hy - s->cy - 4;
+			dirty_mark(s, cy0, cy0 + s->cur_h + 8);
+			if (s->sv_w > 0) dirty_mark(s, s->sv_y, s->sv_y + s->sv_h);
 		}
 		if (failed) { // display unplugged / resized under us
 			s->geom_check = 1;
@@ -1202,8 +1361,9 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		return 0;
 	}
 	int kbps = cfg->bitrate_kbps > 0 ? cfg->bitrate_kbps : 8000;
+	enum AVPixelFormat direct_fmt = (s->cw == s->ow && s->ch == s->oh) ? s->src_fmt : AV_PIX_FMT_NONE;
 	char why[160];
-	if (enc_open_best(&s->enc, s->cfg.codec, s->ow, s->oh, s->fps, kbps, cfg->gop, 0, why, sizeof why) < 0) {
+	if (enc_open_best(&s->enc, s->cfg.codec, s->ow, s->oh, s->fps, kbps, cfg->gop, direct_fmt, 0, why, sizeof why) < 0) {
 		set_err(err, errlen, why);
 		vsess_free(s);
 		return 0;

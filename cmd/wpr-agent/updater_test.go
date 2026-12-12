@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -89,5 +90,78 @@ func TestUpdateCadence(t *testing.T) {
 		if got := nextUpdateInterval(failures); got != want {
 			t.Errorf("%d failed checks: got %v, want %v", failures, got, want)
 		}
+	}
+}
+
+func TestUpdaterWaitForIdleControllerGatingAndRecheck(t *testing.T) {
+	origGrace, origPoll, origMax := idleGrace, idlePoll, idleWaitMax
+	idleGrace = 35 * time.Millisecond
+	idlePoll = 10 * time.Millisecond
+	idleWaitMax = 250 * time.Millisecond
+	t.Cleanup(func() {
+		idleGrace, idlePoll, idleWaitMax = origGrace, origPoll, origMax
+	})
+
+	// 1. Active controller session blocks install; closing it lets idleGrace complete.
+	u := newUpdater(nil, t.TempDir())
+	u.controllers.Store(1)
+	type res struct{ doInstall, recheck bool }
+	ch := make(chan res, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		doInstall, recheck := u.waitForIdle(ctx, false)
+		ch <- res{doInstall, recheck}
+	}()
+	select {
+	case r := <-ch:
+		t.Fatalf("installed prematurely while controller session active: %+v", r)
+	case <-time.After(60 * time.Millisecond):
+	}
+	u.controllers.Store(0)
+	select {
+	case r := <-ch:
+		if !r.doInstall || r.recheck {
+			t.Fatalf("expected doInstall=true recheck=false after idleGrace, got %+v", r)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for idle install after controller disconnected")
+	}
+
+	// 2. Manual Check(false) while busy triggers recheck; Check(true) overrides even buffered Check(false).
+	u2 := newUpdater(nil, t.TempDir())
+	u2.controllers.Store(1)
+	ch2 := make(chan res, 1)
+	go func() {
+		doInstall, recheck := u2.waitForIdle(ctx, false)
+		ch2 <- res{doInstall, recheck}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	u2.Check(false)
+	select {
+	case r := <-ch2:
+		if r.doInstall || !r.recheck {
+			t.Fatalf("expected manual check while busy to return recheck=true, got %+v", r)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out on manual check recheck")
+	}
+
+	u3 := newUpdater(nil, t.TempDir())
+	u3.controllers.Store(1)
+	u3.Check(false)
+	u3.Check(true) // must upgrade buffered Check(false)
+	doInstall, recheck := u3.waitForIdle(ctx, false)
+	if !doInstall || recheck {
+		t.Fatalf("expected Check(true) to force immediate install, got doInstall=%v recheck=%v", doInstall, recheck)
+	}
+
+	// 3. Staying busy past idleWaitMax returns recheck=true instead of waiting forever on a stale version.
+	idleWaitMax = 55 * time.Millisecond
+	u4 := newUpdater(nil, t.TempDir())
+	u4.controllers.Store(1)
+	doInstall, recheck = u4.waitForIdle(ctx, false)
+	if doInstall || !recheck {
+		t.Fatalf("expected idleWaitMax timeout to trigger recheck=true, got doInstall=%v recheck=%v", doInstall, recheck)
 	}
 }

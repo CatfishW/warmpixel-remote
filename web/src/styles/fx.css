@@ -102,7 +102,10 @@
   margin: var(--u) var(--u) 18px;
   max-width: none;
 }
-.home .mobile-switch button { min-height: 44px; padding-inline: 6px; }
+.home .mobile-switch.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.home .mobile-switch button { min-height: 44px; padding-inline: 6px; white-space: nowrap; }
 
 .status-chip {
   display: inline-flex;

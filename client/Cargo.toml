@@ -1,6 +1,6 @@
 [package]
 name = "warmpixel-client"
-version = "0.5.5"
+version = "0.5.14"
 edition = "2021"
 publish = false
 

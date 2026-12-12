@@ -38,6 +38,7 @@ func main() {
 	relaysPath := flag.String("relays", "", "relays.json: regions advertised to clients")
 	secret := flag.String("turn-secret", os.Getenv("WPR_TURN_SECRET"), "shared TURN REST secret (same on all nodes)")
 	turnListen := flag.String("turn-listen", ":3478", "TURN listen address; empty disables TURN")
+	turnTCPOnly := flag.Bool("turn-tcp-only", false, "listen for TURN on TCP only (no UDP 3478 listener)")
 	publicIP := flag.String("public-ip", "", "public IPv4 of this node (TURN relay address)")
 	minPort := flag.Int("relay-min", 49160, "lowest relay port")
 	maxPort := flag.Int("relay-max", 49359, "highest relay port")
@@ -53,7 +54,7 @@ func main() {
 		if *secret == "" {
 			log.Fatal("TURN needs -turn-secret or WPR_TURN_SECRET")
 		}
-		ts, err := sig.StartTURN(sig.TurnConfig{Listen: *turnListen, PublicIP: *publicIP, MinPort: uint16(*minPort), MaxPort: uint16(*maxPort), Secret: *secret})
+		ts, err := sig.StartTURN(sig.TurnConfig{Listen: *turnListen, PublicIP: *publicIP, MinPort: uint16(*minPort), MaxPort: uint16(*maxPort), Secret: *secret, TCPOnly: *turnTCPOnly})
 		if err != nil {
 			log.Fatalf("turn: %v", err)
 		}

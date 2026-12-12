@@ -33,10 +33,12 @@ type fileManager struct {
 }
 
 type upload struct {
-	f    *os.File
-	path string
-	size int64
-	got  int64
+	mu     sync.Mutex
+	f      *os.File
+	path   string
+	size   int64
+	got    int64
+	closed bool
 }
 
 func newFileManager(s *Session) *fileManager {
@@ -151,12 +153,18 @@ func (fm *fileManager) onCtl(t string, data []byte) {
 			close(c)
 			delete(fm.get, r.XID)
 		}
-		if u := fm.put[r.XID]; u != nil {
-			u.f.Close()
-			os.Remove(u.path)
-			delete(fm.put, r.XID)
-		}
+		u := fm.put[r.XID]
+		delete(fm.put, r.XID)
 		fm.mu.Unlock()
+		if u != nil {
+			u.mu.Lock()
+			if !u.closed {
+				u.closed = true
+				u.f.Close()
+			}
+			u.mu.Unlock()
+			os.Remove(u.path)
+		}
 	case "fs.mkdir":
 		if err := os.MkdirAll(filepath.Clean(r.Path), 0o755); err != nil {
 			fm.reply(map[string]any{"t": "fs.err", "path": r.Path, "err": err.Error()})
@@ -201,13 +209,20 @@ func (fm *fileManager) onData(b []byte) {
 	if u == nil {
 		return
 	}
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
 	n, err := u.f.Write(b[4:])
 	u.got += int64(n)
+	done := u.got >= u.size
+	u.mu.Unlock()
 	if err != nil {
 		fm.reply(map[string]any{"t": "fs.err", "xid": xid, "err": err.Error()})
 		return
 	}
-	if u.got >= u.size {
+	if done {
 		fm.finish(xid)
 	}
 }
@@ -220,8 +235,14 @@ func (fm *fileManager) finish(xid uint32) {
 	if u == nil {
 		return
 	}
-	u.f.Close()
-	fm.reply(map[string]any{"t": "fs.saved", "xid": xid, "path": u.path, "size": u.got})
+	u.mu.Lock()
+	if !u.closed {
+		u.closed = true
+		u.f.Close()
+	}
+	got := u.got
+	u.mu.Unlock()
+	fm.reply(map[string]any{"t": "fs.saved", "xid": xid, "path": u.path, "size": got})
 }
 
 func (fm *fileManager) send(xid uint32, path string) {
@@ -235,7 +256,11 @@ func (fm *fileManager) send(xid uint32, path string) {
 		return
 	}
 	defer f.Close()
-	st, _ := f.Stat()
+	st, err := f.Stat()
+	if err != nil {
+		fm.reply(map[string]any{"t": "fs.err", "xid": xid, "err": err.Error()})
+		return
+	}
 	if st.IsDir() {
 		fm.reply(map[string]any{"t": "fs.err", "xid": xid, "err": "is a directory"})
 		return
@@ -305,16 +330,26 @@ func (fm *fileManager) send(xid uint32, path string) {
 
 func (fm *fileManager) closeAll() {
 	fm.mu.Lock()
-	defer fm.mu.Unlock()
+	puts := make([]*upload, 0, len(fm.put))
 	for id, u := range fm.put {
-		u.f.Close()
-		if u.got < u.size {
-			os.Remove(u.path)
-		}
+		puts = append(puts, u)
 		delete(fm.put, id)
 	}
 	for id, c := range fm.get {
 		close(c)
 		delete(fm.get, id)
+	}
+	fm.mu.Unlock()
+	for _, u := range puts {
+		u.mu.Lock()
+		if !u.closed {
+			u.closed = true
+			u.f.Close()
+		}
+		incomplete := u.got < u.size
+		u.mu.Unlock()
+		if incomplete {
+			os.Remove(u.path)
+		}
 	}
 }

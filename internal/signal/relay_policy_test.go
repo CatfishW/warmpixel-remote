@@ -36,3 +36,45 @@ func TestAllocationReservations(t *testing.T) {
 		t.Fatal("slot not released")
 	}
 }
+
+func TestMediaSocketLocalHairpin(t *testing.T) {
+	pc1, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc1.Close()
+	pc2, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc2.Close()
+	p1 := pc1.LocalAddr().(*net.UDPAddr).Port
+	p2 := pc2.LocalAddr().(*net.UDPAddr).Port
+	minP, maxP := min(p1, p2), max(p1, p2)
+	pub := net.ParseIP("8.8.8.8")
+	m1 := &mediaSocket{PacketConn: pc1, self: pub, min: minP, max: maxP}
+	m2 := &mediaSocket{PacketConn: pc2, self: pub, min: minP, max: maxP}
+
+	// Direct loopback destinations remain blocked; only c.self within [min,max] hairpins.
+	if _, err := m1.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: p2}); err == nil {
+		t.Fatal("loopback destination should be rejected")
+	}
+	if _, err := m1.WriteTo([]byte("x"), &net.UDPAddr{IP: pub, Port: maxP + 1}); err == nil {
+		t.Fatal("out-of-range self port should be rejected")
+	}
+	if _, err := m1.WriteTo([]byte("hello"), &net.UDPAddr{IP: pub, Port: p2}); err != nil {
+		t.Fatalf("hairpin write failed: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, from, err := m2.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("hairpin read failed: %v", err)
+	}
+	if string(buf[:n]) != "hello" {
+		t.Fatalf("got %q, want hello", string(buf[:n]))
+	}
+	u := from.(*net.UDPAddr)
+	if !u.IP.Equal(pub) || u.Port != p1 {
+		t.Fatalf("hairpin src = %v, want %v:%d", u, pub, p1)
+	}
+}

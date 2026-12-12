@@ -665,7 +665,279 @@ const ICONS: Record<string, string[]> = {
   ],
 };
 
-export type IconName = keyof typeof ICONS;
+export type IconName = keyof typeof ICONS | keyof typeof VECTOR_ICONS;
+
+function useVectorIcons(): boolean {
+  if (typeof window === 'undefined') return false;
+  if ((window as any).WPRNative) return true;
+  if (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches) return true;
+  return false;
+}
+
+type VecNode = [tag: string, attrs: Record<string, string | number>];
+const VEC_LINE = (x1: number, y1: number, x2: number, y2: number): VecNode => ['line', { x1, y1, x2, y2 }];
+const VEC_RECT = (x: number, y: number, width: number, height: number, rx = 0, extra: Record<string, string | number> = {}): VecNode => ['rect', { x, y, width, height, rx, ...extra }];
+const VEC_PATH = (d: string, extra: Record<string, string | number> = {}): VecNode => ['path', { d, ...extra }];
+const VEC_CIRC = (cx: number, cy: number, r: number, extra: Record<string, string | number> = {}): VecNode => ['circle', { cx, cy, r, ...extra }];
+
+// Redesigned minimalist rounded line-art icon set for Android / mobile (24×24, stroke 1.8),
+// harmonized with the UU-style right-rail & overlay icon language.
+const VECTOR_ICONS: Record<string, VecNode[]> = {
+  monitor: [
+    VEC_RECT(2.5, 3.5, 19, 13.5, 2.4),
+    VEC_LINE(8, 20.5, 16, 20.5),
+    VEC_LINE(12, 17, 12, 20.5),
+  ],
+  laptop: [
+    VEC_RECT(4, 4.5, 16, 11.5, 2),
+    VEC_PATH('M2 18.5 H22', { 'stroke-width': 2 }),
+    VEC_LINE(9.5, 16, 14.5, 16),
+  ],
+  windows: [
+    VEC_RECT(3.5, 4, 7.5, 7, 1.4),
+    VEC_RECT(13, 4, 7.5, 7, 1.4),
+    VEC_RECT(3.5, 13, 7.5, 7, 1.4),
+    VEC_RECT(13, 13, 7.5, 7, 1.4),
+  ],
+  linux: [
+    VEC_PATH('M12 3.5 C9.2 3.5 7.6 5.6 7.6 8.6 V13 C6.1 14.5 5.4 16.4 6 18.2 C6.8 20.2 9.4 20.8 12 20.8 C14.6 20.8 17.2 20.2 18 18.2 C18.6 16.4 17.9 14.5 16.4 13 V8.6 C16.4 5.6 14.8 3.5 12 3.5 Z'),
+    VEC_CIRC(10.2, 8.2, 0.9, { fill: 'currentColor', stroke: 'none' }),
+    VEC_CIRC(13.8, 8.2, 0.9, { fill: 'currentColor', stroke: 'none' }),
+    VEC_PATH('M10.4 10.6 Q12 12.1 13.6 10.6'),
+  ],
+  keyboard: [
+    VEC_RECT(2.5, 5, 19, 14, 2.6),
+    VEC_LINE(6, 9, 7.5, 9),
+    VEC_LINE(10, 9, 11.5, 9),
+    VEC_LINE(14, 9, 15.5, 9),
+    VEC_LINE(17.8, 9, 18.2, 9),
+    VEC_LINE(6, 12.2, 7.5, 12.2),
+    VEC_LINE(10, 12.2, 11.5, 12.2),
+    VEC_LINE(14, 12.2, 15.5, 12.2),
+    VEC_LINE(17.8, 12.2, 18.2, 12.2),
+    VEC_LINE(8, 15.5, 16, 15.5),
+  ],
+  mouse: [
+    VEC_RECT(6, 3, 12, 18, 6),
+    VEC_LINE(6, 11, 18, 11),
+    VEC_LINE(12, 3, 12, 11),
+    VEC_RECT(10.9, 5.8, 2.2, 3.6, 1.1, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  folder: [
+    VEC_PATH('M3 7 C3 5.7 4 4.8 5.2 4.8 H9.4 L11.4 7 H18.8 C20 7 21 7.9 21 9.2 V17.2 C21 18.5 20 19.5 18.8 19.5 H5.2 C4 19.5 3 18.5 3 17.2 Z'),
+  ],
+  file: [
+    VEC_PATH('M6 3.5 H14 L18.5 8 V19.5 C18.5 20.2 17.9 20.8 17.2 20.8 H6.8 C6.1 20.8 5.5 20.2 5.5 19.5 V4.8 C5.5 4.1 6 3.5 6 3.5 Z'),
+    VEC_PATH('M14 3.5 V8 H18.5'),
+    VEC_LINE(8.5, 12.5, 15.5, 12.5),
+    VEC_LINE(8.5, 16, 13.5, 16),
+  ],
+  terminal: [
+    VEC_RECT(2.5, 4, 19, 16, 2.5),
+    VEC_PATH('M6.8 9.2 L10.2 12 L6.8 14.8'),
+    VEC_LINE(12.2, 14.8, 16.8, 14.8),
+  ],
+  chat: [
+    VEC_PATH('M4 5.5 C4 4.4 4.9 3.5 6 3.5 H18 C19.1 3.5 20 4.4 20 5.5 V14.5 C20 15.6 19.1 16.5 18 16.5 H9.5 L5 20 V16.5 H6 C4.9 16.5 4 15.6 4 14.5 Z'),
+    VEC_LINE(8, 8.5, 16, 8.5),
+    VEC_LINE(8, 12, 13.5, 12),
+  ],
+  shield: [
+    VEC_PATH('M12 3 L19.5 6 V11.8 C19.5 16.3 16.3 19.6 12 21 C7.7 19.6 4.5 16.3 4.5 11.8 V6 Z'),
+    VEC_PATH('M9.2 12.2 L11.2 14.2 L15.2 10'),
+  ],
+  power: [
+    VEC_LINE(12, 3.5, 12, 11.5),
+    VEC_PATH('M7.4 6.4 A7.5 7.5 0 1 0 16.6 6.4'),
+  ],
+  full: [
+    VEC_PATH('M4 9 V4 H9'),
+    VEC_PATH('M15 4 H20 V9'),
+    VEC_PATH('M20 15 V20 H15'),
+    VEC_PATH('M9 20 H4 V15'),
+  ],
+  exit: [
+    VEC_PATH('M10 4 H5.8 C4.8 4 4 4.8 4 5.8 V18.2 C4 19.2 4.8 20 5.8 20 H10'),
+    VEC_PATH('M15 8 L19.5 12 L15 16'),
+    VEC_LINE(9.5, 12, 19.5, 12),
+  ],
+  gear: [
+    VEC_CIRC(12, 12, 3.2),
+    VEC_PATH('M19.4 13.5 A7.6 7.6 0 0 0 19.4 10.5 L21.2 9.1 L19.5 6.1 L17.3 6.9 A7.4 7.4 0 0 0 14.7 5.4 L14.2 3.2 H10.8 L10.3 5.4 A7.4 7.4 0 0 0 7.7 6.9 L5.5 6.1 L3.8 9.1 L5.6 10.5 A7.6 7.6 0 0 0 5.6 13.5 L3.8 14.9 L5.5 17.9 L7.7 17.1 A7.4 7.4 0 0 0 10.3 18.6 L10.8 20.8 H14.2 L14.7 18.6 A7.4 7.4 0 0 0 17.3 17.1 L19.5 17.9 L21.2 14.9 Z'),
+  ],
+  chart: [
+    VEC_LINE(3.5, 19.5, 20.5, 19.5),
+    VEC_RECT(5.5, 12.5, 3, 7, 0.8),
+    VEC_RECT(10.5, 8.5, 3, 11, 0.8),
+    VEC_RECT(15.5, 5, 3, 14.5, 0.8),
+  ],
+  game: [
+    VEC_PATH('M6.8 7 H17.2 C19.5 7 21.2 8.9 21 11.4 L20.4 16 C20.1 17.9 18.5 19 16.9 18.4 L14.6 16.5 H9.4 L7.1 18.4 C5.5 19 3.9 17.9 3.6 16 L3 11.4 C2.8 8.9 4.5 7 6.8 7 Z'),
+    VEC_LINE(8, 10.2, 8, 13.4),
+    VEC_LINE(6.4, 11.8, 9.6, 11.8),
+    VEC_CIRC(15.2, 10.8, 0.9, { fill: 'currentColor', stroke: 'none' }),
+    VEC_CIRC(17.2, 12.6, 0.9, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  speaker: [
+    VEC_PATH('M4 9.5 H8 L13.5 5 V19 L8 14.5 H4 Z'),
+    VEC_PATH('M16.8 8.8 A4.8 4.8 0 0 1 16.8 15.2'),
+    VEC_PATH('M19.3 6.5 A8.2 8.2 0 0 1 19.3 17.5'),
+  ],
+  eye: [
+    VEC_PATH('M2.5 12 C5 7.4 8.3 5.5 12 5.5 C15.7 5.5 19 7.4 21.5 12 C19 16.6 15.7 18.5 12 18.5 C8.3 18.5 5 16.6 2.5 12 Z'),
+    VEC_CIRC(12, 12, 2.8),
+  ],
+  lock: [
+    VEC_RECT(5, 10.5, 14, 9.5, 2.4),
+    VEC_PATH('M8 10.5 V7.8 A4 4 0 0 1 16 7.8 V10.5'),
+    VEC_CIRC(12, 15.2, 1.3, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  plus: [
+    VEC_LINE(12, 5, 12, 19),
+    VEC_LINE(5, 12, 19, 12),
+  ],
+  disc: [
+    VEC_CIRC(12, 12, 8.5),
+    VEC_CIRC(12, 12, 3.6, { fill: '#e05a47', stroke: 'none' }),
+  ],
+  bolt: [
+    VEC_PATH('M13 2.8 L5.5 13 H12 L11 21.2 L18.5 11 H12 Z'),
+  ],
+  phone: [
+    VEC_RECT(6.5, 2.5, 11, 19, 2.4),
+    VEC_LINE(10.5, 18.2, 13.5, 18.2),
+  ],
+  link: [
+    VEC_PATH('M9.8 14.2 L14.2 9.8'),
+    VEC_PATH('M11 6.5 L12.8 4.7 A3.7 3.7 0 0 1 18.1 10 L16.3 11.8'),
+    VEC_PATH('M13 17.5 L11.2 19.3 A3.7 3.7 0 0 1 5.9 14 L7.7 12.2'),
+  ],
+  close: [
+    VEC_LINE(6, 6, 18, 18),
+    VEC_LINE(18, 6, 6, 18),
+  ],
+  trash: [
+    VEC_LINE(4, 6.5, 20, 6.5),
+    VEC_PATH('M9.5 6.5 V4.5 C9.5 4 9.9 3.6 10.4 3.6 H13.6 C14.1 3.6 14.5 4 14.5 4.5 V6.5'),
+    VEC_PATH('M6.5 6.5 L7.5 19.2 C7.6 19.9 8.2 20.5 9 20.5 H15 C15.8 20.5 16.4 19.9 16.5 19.2 L17.5 6.5'),
+    VEC_LINE(10.2, 10.5, 10.2, 16.5),
+    VEC_LINE(13.8, 10.5, 13.8, 16.5),
+  ],
+  star: [
+    VEC_PATH('M12 3.2 L14.7 8.7 L20.8 9.6 L16.4 13.9 L17.4 20 L12 17.1 L6.6 20 L7.6 13.9 L3.2 9.6 L9.3 8.7 Z', { fill: 'rgba(241, 199, 91, 0.28)' }),
+  ],
+  check: [
+    VEC_PATH('M4.8 12.4 L9.6 17.2 L19.2 6.8'),
+  ],
+  alert: [
+    VEC_CIRC(12, 12, 8.8),
+    VEC_LINE(12, 7.6, 12, 12.8),
+    VEC_CIRC(12, 16.2, 0.9, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  info: [
+    VEC_CIRC(12, 12, 8.8),
+    VEC_LINE(12, 11, 12, 16.5),
+    VEC_CIRC(12, 7.8, 0.9, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  sun: [
+    VEC_CIRC(12, 12, 4.2),
+    VEC_LINE(12, 3, 12, 5.2),
+    VEC_LINE(12, 18.8, 12, 21),
+    VEC_LINE(3, 12, 5.2, 12),
+    VEC_LINE(18.8, 12, 21, 12),
+    VEC_LINE(5.6, 5.6, 7.2, 7.2),
+    VEC_LINE(16.8, 16.8, 18.4, 18.4),
+    VEC_LINE(18.4, 5.6, 16.8, 7.2),
+    VEC_LINE(7.2, 16.8, 5.6, 18.4),
+  ],
+  moon: [
+    VEC_PATH('M19.5 14.2 A7.8 7.8 0 0 1 9.8 4.5 A7.8 7.8 0 1 0 19.5 14.2 Z'),
+  ],
+  up: [
+    VEC_PATH('M6 14.5 L12 8.5 L18 14.5'),
+  ],
+  download: [
+    VEC_LINE(12, 4, 12, 15),
+    VEC_PATH('M7.5 11 L12 15.5 L16.5 11'),
+    VEC_PATH('M4.5 16.5 V18.5 C4.5 19.3 5.2 20 6 20 H18 C18.8 20 19.5 19.3 19.5 18.5 V16.5'),
+  ],
+  copy: [
+    VEC_RECT(8.5, 8.5, 11, 11, 2),
+    VEC_PATH('M5.5 15.5 H5 C4.2 15.5 3.5 14.8 3.5 14 V5 C3.5 4.2 4.2 3.5 5 3.5 H14 C14.8 3.5 15.5 4.2 15.5 5 V5.5'),
+  ],
+  refresh: [
+    VEC_PATH('M19.2 12 A7.2 7.2 0 1 1 17.1 6.9 L19.5 9.2'),
+    VEC_PATH('M19.5 4.5 V9.2 H14.8'),
+  ],
+  // ---- New UU-inspired Android controls & editor icons
+  ops: [
+    VEC_RECT(3, 4.5, 18, 6, 3),
+    VEC_CIRC(8, 7.5, 1.4, { fill: 'currentColor', stroke: 'none' }),
+    VEC_RECT(3, 13.5, 18, 6, 3),
+    VEC_CIRC(16, 16.5, 1.4, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  desktop: [
+    VEC_RECT(2.5, 4, 19, 13, 2.4),
+    VEC_LINE(8, 20.2, 16, 20.2),
+    VEC_RECT(5.5, 6.8, 2, 2, 0.4, { fill: 'currentColor', stroke: 'none' }),
+    VEC_RECT(8.8, 6.8, 2, 2, 0.4, { fill: 'currentColor', stroke: 'none' }),
+    VEC_RECT(5.5, 10.2, 2, 2, 0.4, { fill: 'currentColor', stroke: 'none' }),
+    VEC_RECT(8.8, 10.2, 2, 2, 0.4, { fill: 'currentColor', stroke: 'none' }),
+  ],
+  windowsGrid: [
+    VEC_RECT(3, 4, 18, 16, 2.4),
+    VEC_LINE(3, 12, 21, 12),
+    VEC_LINE(12, 4, 12, 12),
+    VEC_LINE(14.5, 12, 14.5, 20),
+  ],
+  zoom: [
+    VEC_CIRC(11, 11, 6.8),
+    VEC_LINE(16, 16, 20.5, 20.5),
+    VEC_LINE(11, 8.2, 11, 13.8),
+    VEC_LINE(8.2, 11, 13.8, 11),
+  ],
+  wheel: [
+    VEC_CIRC(12, 12, 8.5),
+    VEC_CIRC(12, 12, 3),
+    VEC_LINE(12, 3.5, 12, 9),
+    VEC_LINE(19.4, 16.2, 14.6, 13.5),
+    VEC_LINE(4.6, 16.2, 9.4, 13.5),
+  ],
+  list: [
+    VEC_RECT(4, 4, 16, 16, 2.6),
+    VEC_LINE(8, 8.8, 16, 8.8),
+    VEC_LINE(8, 12, 16, 12),
+    VEC_LINE(8, 15.2, 13.5, 15.2),
+  ],
+  undo: [
+    VEC_PATH('M8.5 7 L4 11.5 L8.5 16'),
+    VEC_PATH('M4 11.5 H14.5 A4.5 4.5 0 0 1 14.5 20.5 H12'),
+  ],
+  redo: [
+    VEC_PATH('M15.5 7 L20 11.5 L15.5 16'),
+    VEC_PATH('M20 11.5 H9.5 A4.5 4.5 0 0 0 9.5 20.5 H12'),
+  ],
+  align: [
+    VEC_LINE(12, 3, 12, 21),
+    VEC_RECT(5, 6.5, 5, 4, 1),
+    VEC_RECT(14, 13.5, 5, 4, 1),
+  ],
+  layers: [
+    VEC_PATH('M12 4 L20 8.5 L12 13 L4 8.5 Z'),
+    VEC_PATH('M4 12.5 L12 17 L20 12.5'),
+    VEC_PATH('M4 16.5 L12 21 L20 16.5'),
+  ],
+};
+
+const vecCache = new Map<string, any[]>();
+function vecNodes(name: string) {
+  const hit = vecCache.get(name);
+  if (hit) return hit;
+  const spec = VECTOR_ICONS[name] || VECTOR_ICONS.gear;
+  const out = spec.map(([tag, attrs]) => h(tag, attrs));
+  vecCache.set(name, out);
+  return out;
+}
 
 const cache = new Map<string, any[]>();
 function rects(name: string) {
@@ -695,7 +967,34 @@ function rects(name: string) {
   return out;
 }
 
-export function Icon({ name, size, class: cls }: { name: IconName | string; size?: 'sm' | 'lg' | 'xl'; class?: string }) {
+export function Icon({
+  name,
+  size,
+  class: cls,
+  variant = 'auto',
+}: {
+  name: IconName | string;
+  size?: 'sm' | 'lg' | 'xl';
+  class?: string;
+  variant?: 'auto' | 'vector' | 'pixel';
+}) {
+  const vec = variant === 'vector' || (variant === 'auto' && useVectorIcons());
+  if (vec && VECTOR_ICONS[name]) {
+    return h(
+      'svg',
+      {
+        class: `icon vec ${size || ''} ${cls || ''}`,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '1.8',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        'aria-hidden': 'true',
+      },
+      vecNodes(name),
+    );
+  }
   return h('svg', { class: `icon ${size || ''} ${cls || ''}`, viewBox: '0 0 16 16', 'aria-hidden': 'true' }, rects(name));
 }
 

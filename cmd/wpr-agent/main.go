@@ -5,7 +5,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +24,7 @@ import (
 var defaultServer = "https://remote.warmpix.com"
 
 func main() {
+	prepareElevation()
 	if len(os.Args) > 1 && os.Args[1] == "tunnel" {
 		runTunnel(os.Args[2:])
 		return
@@ -104,7 +108,11 @@ func main() {
 	}
 	go func() {
 		for e := range a.Events {
-			uiBroadcast(e)
+			// View-only connections must be completely silent on the controlled device:
+			// no local UI broadcast, toast, notification, or tray indicator change.
+			if !(e.View && (e.Type == "session" || e.Type == "session-end")) {
+				uiBroadcast(e)
+			}
 			switch e.Type {
 			case "status":
 				platformStatus(cfg.Get(), e.Online)
@@ -120,11 +128,15 @@ func main() {
 					platformNotify("远控请求", e.Name+" 请求控制本机")
 				}
 			case "session":
-				log.Printf("controlled by %q (%s) via %s", e.Name, e.IP, e.Detail)
-				platformSessions(len(a.Sessions()), true)
+				log.Printf("session from %q (%s) via %s (view=%v)", e.Name, e.IP, e.Detail, e.View)
+				if !e.View {
+					platformSessions(a.ControlSessionCount(), true)
+				}
 			case "session-end":
-				log.Printf("session with %q ended", e.Name)
-				platformSessions(len(a.Sessions()), a.Online())
+				log.Printf("session with %q ended (view=%v)", e.Name, e.View)
+				if !e.View {
+					platformSessions(a.ControlSessionCount(), a.Online())
+				}
 			}
 		}
 	}()
@@ -132,21 +144,26 @@ func main() {
 	go func() {
 		for {
 			platformStatus(cfg.Get(), a.Online())
-			platformSessions(len(a.Sessions()), a.Online())
+			platformSessions(a.ControlSessionCount(), a.Online())
 			time.Sleep(2 * time.Second)
 		}
 	}()
-	go func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
-		<-ch
+	shutdown := func() {
+		platformStop()
 		cancel()
 		for _, s := range a.Sessions() {
 			a.Kick(s["id"].(string))
 		}
 		os.Exit(0)
+	}
+	go func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		<-ch
+		shutdown()
 	}()
 	runMain(uiURL, *openUI)
+	shutdown()
 }
 
 // ensureAutostart switches start-at-login on once (first run of a build that
@@ -182,14 +199,43 @@ func acquireSingleInstanceWait() bool {
 	return false
 }
 
+var openURLFunc = openURL
+
 // showRunning asks the already-running copy to show its window (second launch
-// from the Start menu / desktop). The UI address is kept in the data folder.
+// from the Start menu / desktop). Prefers POST /local/api/show so the running
+// instance raises its single existing window; falls back to openURL only if
+// the local API is unreachable or unsupported.
 func showRunning(dataDir string) bool {
 	b, err := os.ReadFile(filepath.Join(dataDir, "ui.url"))
-	if err != nil || !strings.HasPrefix(string(b), "http://127.0.0.1:") {
+	if err != nil {
 		return false
 	}
-	openURL(strings.TrimSpace(string(b)))
+	raw := strings.TrimSpace(string(b))
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	hostName := u.Hostname()
+	if hostName != "127.0.0.1" && hostName != "localhost" {
+		return false
+	}
+	if tok := u.Query().Get("local"); tok != "" && u.Port() != "" {
+		showURL := fmt.Sprintf("http://%s/local/api/show", u.Host)
+		req, err := http.NewRequest(http.MethodPost, showURL, nil)
+		if err == nil {
+			req.Header.Set("X-WPR-Token", tok)
+			client := &http.Client{Timeout: 1500 * time.Millisecond}
+			resp, err := client.Do(req)
+			if err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return true
+				}
+			}
+		}
+	}
+	openURLFunc(raw)
 	return true
 }
 

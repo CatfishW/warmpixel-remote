@@ -3,45 +3,103 @@
 // delay); input and control go over pre-negotiated data channels.
 import initClient, { Handshake, BrowserPeer, AdaptiveVideo } from '../generated/client.js';
 import wasmURL from '../generated/client_bg.wasm?url';
-import { PictureWatch, type PictureState } from './video-settings.ts';
+import {
+  CODEC_FALLBACK_MIN_BYTES,
+  CODEC_FALLBACK_MIN_PACKETS,
+  PictureWatch,
+  type PictureState,
+  RttTracker,
+  computeJitterBufferTargetMs,
+  computeMeasuredRefreshHz,
+  detectHardwareCodecs,
+  isCellularNetwork,
+  isTransportFreeze,
+  normalizeNativeRefreshHz,
+  shouldFallbackCodec,
+} from './video-settings.ts';
 import type { MotionKind } from '../input/proto.ts';
 import { Signal, rankRelays, pickIce } from './signal.ts';
 import { readRelaySettings } from './relay-store.ts';
 import { browserIceServers } from './turn.ts';
 import { routeFor } from './relay-route.ts';
 import { loadAccount } from './account.ts';
+import { api, isLocal } from '../local.ts';
+
+declare global {
+  interface Window {
+    __wprRefreshHz?: number;
+  }
+}
+
+let cachedLanIPs: string[] = [];
+let lanIPsAt = 0;
+
+/** Discover real local LAN IPv4 addresses from the native shell (desktop/Android/iOS) so
+ *  we can pair real IPv4 host candidates alongside browser mDNS (.local) candidates. */
+async function getLocalLanIPs(): Promise<string[]> {
+  if (typeof window === 'undefined') return [];
+  if (Array.isArray(window.__wprLanIPs) && window.__wprLanIPs.length > 0) {
+    return window.__wprLanIPs.slice(0, 3);
+  }
+  const now = performance.now();
+  if (cachedLanIPs.length > 0 && now - lanIPsAt < 15000) return cachedLanIPs;
+  if (isLocal()) {
+    try {
+      const st = await api<{ lanIPs?: string[] }>('state');
+      if (Array.isArray(st?.lanIPs)) {
+        cachedLanIPs = st.lanIPs.filter((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip)).slice(0, 3);
+        lanIPsAt = now;
+        return cachedLanIPs;
+      }
+    } catch {}
+  }
+  return cachedLanIPs;
+}
+
+/** Synthesize real LAN IPv4 sibling host candidates when WebRTC obscures them as *.local mDNS. */
+function expandMdnsCandidate(c: RTCIceCandidateInit, lanIPs: string[]): RTCIceCandidateInit[] {
+  const line = c.candidate || '';
+  if (!line || lanIPs.length === 0) return [];
+  const parts = line.trim().split(/\s+/);
+  // RFC 5245: candidate:<foundation> <component> <proto> <priority> <addr> <port> typ <type> ...
+  if (parts.length < 8) return [];
+  if (parts[2].toLowerCase() !== 'udp' || parts[6] !== 'typ' || parts[7] !== 'host') return [];
+  if (!/\.local$/i.test(parts[4])) return [];
+  const out: RTCIceCandidateInit[] = [];
+  for (let i = 0; i < lanIPs.length; i++) {
+    const next = [...parts];
+    next[0] = `candidate:lan${i}`;
+    next[4] = lanIPs[i];
+    out.push({ ...c, candidate: next.join(' ') });
+  }
+  return out;
+}
 
 let wasmReady: Promise<unknown> | null = null;
 let cachedCodecs: Promise<string[]> | null = null;
 
 function probeCodecs(): Promise<string[]> {
   return (cachedCodecs ??= (async () => {
-    const codecs: string[] = [];
     try {
       const rc = RTCRtpReceiver.getCapabilities('video');
-      const mimes = new Set((rc?.codecs || []).map((c) => c.mimeType.toUpperCase()));
-      const hw = async (contentType: string) => {
-        try {
-          const r = await navigator.mediaCapabilities.decodingInfo({
-            type: 'webrtc',
-            video: { contentType, width: 1920, height: 1080, framerate: 60, bitrate: 20_000_000 },
-          } as any);
-          return r.supported && r.powerEfficient;
-        } catch {
-          return false;
-        }
+      const receiverMimes = (rc?.codecs || []).map((c) => c.mimeType);
+      const mc = navigator.mediaCapabilities;
+      const decodingInfo = mc && typeof mc.decodingInfo === 'function'
+        ? (cfg: any) => mc.decodingInfo(cfg)
+        : undefined;
+      const canPlayType = (mime: string) => {
+        if (typeof document === 'undefined') return '';
+        return document.createElement('video').canPlayType(mime);
       };
-      const [hevc, av1] = await Promise.all([
-        mimes.has('VIDEO/H265') ? hw('video/h265') : Promise.resolve(false),
-        mimes.has('VIDEO/AV1') ? hw('video/av1') : Promise.resolve(false),
-      ]);
-      if (hevc) codecs.push('H265');
-      if (av1) codecs.push('AV1');
-      if (mimes.has('VIDEO/H264')) codecs.push('H264');
+      return await detectHardwareCodecs({
+        receiverMimes,
+        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        decodingInfo,
+        canPlayType,
+      });
     } catch {
-      codecs.push('H264');
+      return ['H264'];
     }
-    return codecs.length ? codecs : ['H264'];
   })());
 }
 
@@ -66,14 +124,19 @@ export interface Credentials {
 }
 
 export interface Caps {
+  motion?: boolean;
+  relayId?: string;
   detail?: boolean;
   view?: boolean;
   viewAuth?: boolean;
   freshRoute?: boolean;
   allRegions?: boolean;
+  matchRes?: boolean;
   codecs: string[];
   w: number;
   h: number;
+  aspectW?: number;
+  aspectH?: number;
   fps: number;
   touch: boolean;
   kbps?: number;
@@ -83,17 +146,20 @@ export interface Caps {
 
 export interface Stats {
   picture: PictureState;
-  rtt: number; // ms, ICE round trip
+  rtt: number; // latest fresh round trip in ms
+  rttSource: 'ICE' | 'SCTP';
   fps: number;
   kbps: number;
   decodeMs: number;
   jitterMs: number;
   lossPct: number;
+  relayTransport?: string;
   path: string; // "P2P 直连" / "中转 · region"
   codec: string;
   res: string;
   hostEncMs: number;
   hostMs: number;
+  captureToDisplayMs?: number;
   e2eMs: number; // estimated capture -> display
   bwe: number;
   freeze: number;
@@ -111,42 +177,84 @@ const DENY: Record<string, string> = {
   'host-error': '对方设备出错，无法开始远控',
 };
 
-// Sample the compositor only once, while the tab is visible.
+// Honor native shell refresh rate (macOS/iOS ProMotion, Android high-Hz) first, and
+// re-probe on session start / screen changes instead of caching 60Hz forever.
 let refresh: Promise<number> | null = null;
-function displayRefresh(): Promise<number> {
-  if (document.hidden) return Promise.resolve(60);
-  return refresh ??= new Promise(resolve => {
+let refreshKey = '';
+let refreshAt = 0;
+let lastMeasuredHz = 60;
+
+export function nativeRefreshHz(): number {
+  if (typeof window === 'undefined') return 0;
+  return normalizeNativeRefreshHz(window.__wprRefreshHz);
+}
+
+function screenRefreshKey(): string {
+  if (typeof window === 'undefined') return '';
+  const scr = window.screen;
+  return `${scr?.width || 0}x${scr?.height || 0}@${window.devicePixelRatio || 1}`;
+}
+
+function displayRefresh(fresh = false): Promise<number> {
+  const nativeHz = nativeRefreshHz();
+  if (nativeHz > 0) {
+    lastMeasuredHz = nativeHz;
+    return Promise.resolve(nativeHz);
+  }
+  if (typeof document !== 'undefined' && document.hidden) return Promise.resolve(lastMeasuredHz || 60);
+  const now = performance.now();
+  const key = screenRefreshKey();
+  if (!fresh && refresh && key === refreshKey && now - refreshAt < 5000) return refresh;
+  refreshKey = key;
+  refreshAt = now;
+  refresh = new Promise((resolve) => {
     const samples: number[] = [];
     let previous = 0, id = 0;
     const finish = () => {
       clearTimeout(timer);
       cancelAnimationFrame(id);
-      samples.sort((a,b) => a-b);
-      const delta = samples[Math.floor(samples.length / 2)] || 1000 / 60;
-      resolve(Math.max(30, Math.min(240, Math.round(1000 / delta))));
+      const nativeNow = nativeRefreshHz();
+      if (nativeNow > 0) {
+        lastMeasuredHz = nativeNow;
+        resolve(nativeNow);
+        return;
+      }
+      const hz = computeMeasuredRefreshHz(samples);
+      lastMeasuredHz = hz;
+      resolve(hz);
     };
-    const timer = setTimeout(finish, 250);
-    const tick = (now: number) => {
-      if (previous && now > previous) samples.push(now-previous);
-      previous = now;
-      if (samples.length >= 6) finish(); else id = requestAnimationFrame(tick);
+    const timer = setTimeout(finish, 280);
+    const tick = (t: number) => {
+      if (previous && t > previous) samples.push(t - previous);
+      previous = t;
+      if (samples.length >= 12) finish(); else id = requestAnimationFrame(tick);
     };
     id = requestAnimationFrame(tick);
   });
+  return refresh;
+}
+
+/** Re-probe display refresh rate (e.g. after monitor change, DPR switch, or native session mode). */
+export function refreshDisplayHz(): Promise<number> {
+  return displayRefresh(true);
 }
 
 export async function localCaps(): Promise<Caps> {
-  const [codecs, fps] = await Promise.all([probeCodecs(), displayRefresh()]);
+  const [codecs, fps] = await Promise.all([probeCodecs(), displayRefresh(true)]);
   // Same sizing rule as SessionView.requestVideo, so the host's first capture
   // already matches and no restart is needed after connecting.
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
   const touch = matchMedia('(pointer: coarse)').matches;
-  let w = Math.round(window.innerWidth * dpr), h = Math.round(window.innerHeight * dpr);
+  const aspectW = Math.round(window.innerWidth * dpr);
+  const aspectH = Math.round(window.innerHeight * dpr);
+  let w = aspectW, h = aspectH;
   if (touch) {
-    w = Math.min(2048, Math.round(Math.max(w, h) * 1.35));
+    const isTablet = Math.min(window.innerWidth, window.innerHeight) >= 600;
+    const autoCap = isCellularNetwork() ? 2048 : isTablet ? 2880 : 2560;
+    w = Math.min(autoCap, Math.round(Math.max(w, h) * 1.35));
     h = w;
   }
-  return { codecs: [...codecs], w, h, fps, touch };
+  return { codecs: [...codecs], w, h, aspectW, aspectH, fps, touch };
 }
 
 export class RemoteSession extends EventTarget {
@@ -157,11 +265,12 @@ export class RemoteSession extends EventTarget {
   ch: Record<keyof typeof DC, RTCDataChannel | null> = { ctl: null, in: null, key: null, file: null, term: null, cur: null };
   stream = new MediaStream();
   hello: any = null;
+  cursorShape: any = null;
   vstate: any = null;
   hstats: any = {};
   stats: Partial<Stats> = {};
   authKind = '';
-  displayHz = 60;
+  displayHz = nativeRefreshHz() || 60;
   error = '';
   transportFailed = false;
   private disconnectTimer = 0;
@@ -170,12 +279,24 @@ export class RemoteSession extends EventTarget {
   private peer: BrowserPeer | null = null;
   private adaptation: AdaptiveVideo | null = null;
   private autoSize: { w: number; h: number } | null = null;
+  private lastAspect: { w: number; h: number } | null = null;
+  private videoReceiver: RTCRtpReceiver | null = null;
+  private jitterTargetMs = 0;
+  private appliedJitterMs = -1;
   private requestedVideo = '';
-  private desiredFPS = 60;
+  private desiredFPS = nativeRefreshHz() || 60;
+  private prevDecodedDelta = 0;
+  private prevHostFps = 0;
   private textMode = false;
+  private motionClarity = false;
+  private selectedPair = '';
+  private lastIceResponses?: number;
+  relayId = '';
+  systemRelays = true;
   private picture = new PictureWatch();
   private lastRefresh = -Infinity;
   private hostReportAt = -Infinity;
+  private rtt = new RttTracker();
   private lastPathReport = -Infinity;
   private lastAdaptedReport = -Infinity;
   captureSampleAt = -Infinity;
@@ -191,8 +312,10 @@ export class RemoteSession extends EventTarget {
   private pingTimer = 0;
   private requestedCodecs: string[] = [];
   private connectedAt = 0;
+  private rtpVideoSince = 0;
   private totalFramesDecoded = 0;
   private codecFallbackFired = false;
+  private videoElement: HTMLVideoElement | null = null;
   private previousSample?: { id: string; ts: number; bytes: number; frames: number; lost: number; received: number; decode: number; delay: number; emitted: number };
   private offs: (() => void)[] = [];
   t0 = performance.now();
@@ -205,6 +328,11 @@ export class RemoteSession extends EventTarget {
 
   private readonly requestedView: boolean;
   get viewOnly() { return this.requestedView || this.hello?.caps?.viewOnly === true; }
+
+  /** Attach the rendered <video> element so codec-fallback checks verify actual videoWidth === 0. */
+  attachVideoElement(v: HTMLVideoElement | null) {
+    this.videoElement = v;
+  }
 
   constructor(hostId: string, sig: Signal, requestedView = false) {
     super();
@@ -231,10 +359,18 @@ export class RemoteSession extends EventTarget {
   async start(cred: Credentials, name: string, caps: Caps) {
     const ice = this.sig.welcome?.ice || [];
     const signal = this.routeAbort.signal;
-    this.routeTask = readRelaySettings().then(cfg => routeFor(cfg, ice, signal)).then(async route => {
-      if (!caps.allRegions && !route.name && route.servers.length && ice.length > 1) {
-        const rank = await rankRelays(ice, 1800, caps.freshRoute).catch(() => []);
-        if (!signal.aborted) route.servers = browserIceServers(pickIce(ice, rank));
+    this.relayId = caps.relayId || '';
+    this.routeTask = readRelaySettings().then(cfg => routeFor(cfg, ice, signal, caps.relayId)).then(async route => {
+      this.systemRelays = !route.name && route.servers.length > 0;
+      if (this.systemRelays && caps.relayId) {
+        route.name = this.sig.welcome?.relays?.find(node => node.id === caps.relayId)?.name || '';
+      } else if (!caps.allRegions && this.systemRelays && ice.length > 1) {
+        const rank = rankRelays(ice, 1800, caps.freshRoute).catch(() => []);
+        // Cached results are synchronous. A cold TURN ranking must not gate direct ICE.
+        const ranked = caps.freshRoute || route.force ? await rank : await Promise.race([
+          rank, new Promise<[]>(resolve => setTimeout(() => resolve([]), 60)),
+        ]);
+        if (!signal.aborted) route.servers = browserIceServers(pickIce(ice, ranked, true));
       }
       return route;
     }).catch(e => {
@@ -247,8 +383,17 @@ export class RemoteSession extends EventTarget {
     await preloadClient();
     if (this.state === 'closed') return;
     const leavePage = (e: PageTransitionEvent) => { if (!e.persisted) this.close(); };
+    const onNativeHz = (e: Event) => {
+      const hz = normalizeNativeRefreshHz((e as CustomEvent).detail) || nativeRefreshHz();
+      if (hz > 0) this.displayHz = hz;
+    };
     window.addEventListener('pagehide', leavePage);
-    this.offs.push(() => window.removeEventListener('pagehide', leavePage));
+    window.addEventListener('wpr-refresh-hz', onNativeHz);
+    this.offs.push(
+      () => window.removeEventListener('pagehide', leavePage),
+      () => window.removeEventListener('wpr-refresh-hz', onNativeHz),
+    );
+    if (caps.fps > 0) this.desiredFPS = caps.fps;
     this.auth = new Handshake(this.hostId);
     if (this.requestedView) this.auth.restrict_to_view();
     this.adaptation = new AdaptiveVideo();
@@ -335,12 +480,19 @@ export class RemoteSession extends EventTarget {
       return;
     }
     this.set('negotiating');
+    // Gathering starts at setLocalDescription. Pre-pooling here would only
+    // create duplicate TURN allocations after the offer has already arrived.
     const route = await this.routeTask;
     if (!route || !this.auth || this.routeAbort.signal.aborted) return;
+    const lanTask = route.force ? Promise.resolve([] as string[]) : getLocalLanIPs();
     this.relayName = route.name;
     this.relayFallback = route.fallback;
     this.mark(route.fallback ? 'ice-system-fallback' : 'ice-ready');
-    const peer = new BrowserPeer(this.auth, sdp, mac, { iceServers: route.servers,
+    const iceServers = route.force
+      ? route.servers
+      : [...route.servers, { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.miwifi.com:3478'] }];
+    const peer = new BrowserPeer(this.auth, sdp, mac, { iceServers,
+      iceCandidatePoolSize: 0,
       bundlePolicy: 'max-bundle', iceTransportPolicy: route.force ? 'relay' : 'all' });
     this.peer = peer;
     this.auth.free();
@@ -348,6 +500,17 @@ export class RemoteSession extends EventTarget {
     this.armTimeout(25000, '连接超时（无法打通网络）');
     this.mark('offer');
     const pc = this.pc = peer.connection;
+    pc.onicecandidate = (e) => {
+      if (!e.candidate) return;
+      const json = e.candidate.toJSON();
+      this.sig.send(this.hostId, { k: 'ice', s: this.sid, c: json });
+      if (!route.force && json.candidate?.includes('.local')) void lanTask.then(ips => {
+        if (this.pc !== pc) return;
+        for (const sibling of expandMdnsCandidate(json, ips)) {
+          this.sig.send(this.hostId, { k: 'ice', s: this.sid, c: sibling });
+        }
+      });
+    };
     for (const label of Object.keys(DC) as (keyof typeof DC)[]) this.ch[label] = peer.channel(DC[label])!;
     const { ctl, file, term, cur } = this.ch;
     this.ch.in!.onbufferedamountlow = () => this.peer?.flush_motion();
@@ -360,13 +523,19 @@ export class RemoteSession extends EventTarget {
       if (v.getUint8(0) === 1) this.fire('curpos', { x: v.getUint16(1, true) / 65535, y: v.getUint16(3, true) / 65535, visible: !!(v.getUint8(5) & 1), inside: !!(v.getUint8(5) & 2) });
     };
     ctl!.onopen = () => {
-      this.pingTimer = window.setInterval(() => this.ctl({ t: 'ping', t0: performance.now() }), 1000);
+      this.pingTimer = window.setInterval(() => this.ctl({ t: 'ping', t0: performance.now(), needHello: !this.hello || undefined }), 1000);
     };
     pc.ontrack = (e) => {
       const tuneReceiver = () => {
-        // Render as soon as frames decode: no jitter buffer target (Chrome) / playout hint.
-        try { (e.receiver as any).jitterBufferTarget = 0; } catch {}
+        if (e.track.kind === 'video') {
+          this.videoReceiver = e.receiver;
+          this.appliedJitterMs = -1;
+          this.applyJitterBuffer(e.receiver, this.jitterTargetMs);
+          return;
+        }
+        // Keep audio playout minimal as before.
         try { (e.receiver as any).playoutDelayHint = 0; } catch {}
+        try { (e.receiver as any).jitterBufferTarget = 0; } catch {}
       };
       tuneReceiver();
       this.stream.addTrack(e.track);
@@ -377,9 +546,6 @@ export class RemoteSession extends EventTarget {
         }, { once: true });
       }
       this.fire('track', e.track);
-    };
-    pc.onicecandidate = (e) => {
-      if (e.candidate) this.sig.send(this.hostId, { k: 'ice', s: this.sid, c: e.candidate.toJSON() });
     };
     pc.onconnectionstatechange = () => {
       const s = pc.connectionState;
@@ -394,7 +560,17 @@ export class RemoteSession extends EventTarget {
         this.mark('connected');
         this.picture.reset(performance.now());
         this.set('connected');
+        // Video can start before SCTP. A missing permissions reply or a
+        // closed input channel must not leave a silent, permanent spectator.
+        let missingSince: number | undefined;
         this.statsTimer = window.setInterval(() => {
+          const ready = this.hello && this.ch.ctl?.readyState === 'open' &&
+            (this.viewOnly || (this.ch.key?.readyState === 'open' && this.ch.in?.readyState === 'open'));
+          if (ready || pc.connectionState !== 'connected') missingSince = undefined;
+          else if (performance.now() - (missingSince ??= performance.now()) >= 10000) {
+            this.fail('控制通道未就绪，请重新连接', true);
+            return;
+          }
           if (this.sampling) return;
           this.sampling = true;
           void this.pollStats().catch(() => {}).finally(() => { this.sampling = false; });
@@ -429,6 +605,9 @@ export class RemoteSession extends EventTarget {
         if (this.hello) return;
         this.hello = m;
         break;
+      case 'cursor':
+        this.cursorShape = m;
+        break;
       case 'vstate':
         this.vstate = m.v;
         break;
@@ -437,7 +616,12 @@ export class RemoteSession extends EventTarget {
         this.hostReportAt = performance.now();
         break;
       case 'pong': {
-        this.stats.rtt = performance.now() - m.t0;
+        const now = performance.now();
+        const display = this.rtt.observePong(now - m.t0, now);
+        if (display != null) {
+          this.stats.rtt = display;
+          this.stats.rttSource = this.rtt.deliveryRtt(now) != null ? 'ICE' : 'SCTP';
+        }
         break;
       }
       case 'codec-fallback': {
@@ -491,9 +675,27 @@ export class RemoteSession extends EventTarget {
     this.ctl({ t: this.hello.caps?.videoRecovery ? 'recover-video' : 'kf', restart: manual });
   }
 
-  setVideo(v: Partial<{ display: number; w: number; h: number; fps: number; maxKbps: number; kbps: number; cursor: string; detail: boolean }>, automatic?: boolean, text = false) {
+  private applyJitterBuffer(rx: RTCRtpReceiver | null, targetMs: number) {
+    if (!rx) return;
+    const ms = Math.max(0, Math.min(35, Math.round(targetMs)));
+    if (ms === this.appliedJitterMs) return;
+    this.appliedJitterMs = ms;
+    // Set legacy playoutDelayHint first so W3C jitterBufferTarget wins when both exist.
+    try { (rx as any).playoutDelayHint = ms / 1000; } catch {}
+    try { (rx as any).jitterBufferTarget = ms; } catch {}
+  }
+
+  /** Clear adaptive downscale/FPS throttle (e.g. after explicit user FPS/quality selection). */
+  resetAdaptation() {
+    this.adaptation?.reset();
+    this.requestedVideo = '';
+  }
+
+  setVideo(v: Partial<{ display: number; w: number; h: number; aspectW: number; aspectH: number; fps: number; maxKbps: number; kbps: number; cursor: string; motion: boolean; detail: boolean; matchRes: boolean }>, automatic?: boolean, text = false) {
+    if (v.aspectW && v.aspectH) this.lastAspect = { w: v.aspectW, h: v.aspectH };
     if (automatic !== undefined) {
-      const next = automatic || text ? { w: v.w ?? 0, h: v.h ?? 0 } : null;
+      this.motionClarity = !!v.motion;
+      const next = automatic || text || this.motionClarity ? { w: v.w ?? 0, h: v.h ?? 0 } : null;
       if (this.textMode !== text || this.autoSize?.w !== next?.w || this.autoSize?.h !== next?.h || (v.fps && this.desiredFPS !== v.fps)) {
         this.adaptation?.reset();
       }
@@ -501,9 +703,13 @@ export class RemoteSession extends EventTarget {
       this.textMode = text;
       if (v.fps) this.desiredFPS = v.fps;
     }
-    const out = { ...this.vstate, ...v, kbps: v.kbps ?? 0 };
+    const out = { ...this.vstate, ...v, motion: this.motionClarity, kbps: v.kbps ?? 0 };
+    if (out.matchRes && this.lastAspect && (!out.aspectW || !out.aspectH)) {
+      out.aspectW = this.lastAspect.w;
+      out.aspectH = this.lastAspect.h;
+    }
     if (this.autoSize && this.adaptation) {
-      const scale = this.textMode ? 1 : this.adaptation.percent / 100;
+      const scale = this.textMode || this.motionClarity ? 1 : this.adaptation.percent / 100;
       out.w = this.autoSize.w * scale;
       out.h = this.autoSize.h * scale;
       out.fps = this.adaptation.delivery_fps(this.desiredFPS);
@@ -513,7 +719,7 @@ export class RemoteSession extends EventTarget {
 
   private sendVideo(out: any) {
     if (this.ch.ctl?.readyState !== 'open') return;
-    for (const k of ['w', 'h', 'fps', 'maxKbps', 'kbps']) if (typeof out[k] === 'number') out[k] = Math.round(out[k]);
+    for (const k of ['w', 'h', 'aspectW', 'aspectH', 'fps', 'maxKbps', 'kbps']) if (typeof out[k] === 'number') out[k] = Math.round(out[k]);
     const wire = JSON.stringify(out);
     if (wire === this.requestedVideo) return;
     this.requestedVideo = wire;
@@ -526,20 +732,26 @@ export class RemoteSession extends EventTarget {
     const r = await pc.getStats();
     if (pc !== this.pc) return;
     let pairId = '';
-    let decoded = 0, incoming = false, freeze = false;
-    delete this.stats.decodeMs;
-    delete this.stats.jitterMs;
-    this.stats.fps = 0;
-    this.stats.kbps = 0;
+    let decoded = 0, incoming = false, sawVideo = false, advancedVideo = false;
+    let sameStream = false, nextFreezeCount = this.stats.freeze ?? 0;
+    const prevFreezeCount = this.stats.freeze;
+    let rtpJitterSec = 0;
     r.forEach((s: any) => {
       if (s.type === 'transport' && s.selectedCandidatePairId) pairId = s.selectedCandidatePairId;
       if (!pairId && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pairId = s.id;
       if (s.type === 'inbound-rtp' && (s.kind || s.mediaType) === 'video') {
+        sawVideo = true;
+        if (typeof s.jitter === 'number' && Number.isFinite(s.jitter)) rtpJitterSec = s.jitter;
         const now = { id: s.id, ts: s.timestamp, frames: s.framesDecoded || 0, bytes: s.bytesReceived || 0,
           lost: s.packetsLost || 0, received: s.packetsReceived || 0, decode: s.totalDecodeTime || 0,
           delay: s.jitterBufferDelay || 0, emitted: s.jitterBufferEmittedCount || 0 };
         const old = this.previousSample;
-        if (old && old.id === now.id && now.ts > old.ts && now.frames >= old.frames && now.bytes >= old.bytes) {
+        sameStream = old?.id === now.id;
+        nextFreezeCount = s.freezeCount || 0;
+        if (old && sameStream && now.ts > old.ts && now.frames >= old.frames && now.bytes >= old.bytes) {
+          advancedVideo = true;
+          delete this.stats.decodeMs;
+          delete this.stats.jitterMs;
           const ms = now.ts - old.ts, frames = now.frames - old.frames, emitted = now.emitted - old.emitted;
           decoded = frames;
           incoming = now.bytes > old.bytes;
@@ -549,25 +761,73 @@ export class RemoteSession extends EventTarget {
           this.stats.lossPct = lost + received ? Math.round(lost * 1000 / (lost + received)) / 10 : 0;
           if (frames && s.totalDecodeTime != null) this.stats.decodeMs = Math.max(0, Math.round((now.decode - old.decode) * 10000 / frames) / 10);
           if (emitted > 0) this.stats.jitterMs = Math.max(0, Math.round((now.delay - old.delay) * 10000 / emitted) / 10);
+        } else if (!old || !sameStream || now.frames < old.frames || now.bytes < old.bytes) {
+          // Stream reset or initial sample (preserve previous values when WebKit returns a cached timestamp).
+          advancedVideo = true;
+          delete this.stats.decodeMs;
+          delete this.stats.jitterMs;
+          this.stats.fps = 0;
+          this.stats.kbps = 0;
         }
         if (old?.id !== now.id && now.frames > 0) decoded = 1;
         if (now.frames > this.totalFramesDecoded) this.totalFramesDecoded = now.frames;
-        freeze = old?.id === now.id && (s.freezeCount || 0) > (this.stats.freeze ?? 0);
         this.previousSample = now;
         if (s.frameWidth && s.frameHeight) this.stats.res = `${s.frameWidth}×${s.frameHeight}`;
-        this.stats.freeze = s.freezeCount || 0;
+        this.stats.freeze = nextFreezeCount;
         const codec = r.get(s.codecId);
         if (codec) this.stats.codec = codec.mimeType.replace('video/', '');
       }
     });
+    if (!sawVideo) {
+      delete this.stats.decodeMs;
+      delete this.stats.jitterMs;
+      this.stats.fps = 0;
+      this.stats.kbps = 0;
+    }
     const pair = r.get(pairId);
+    const nowMs = performance.now();
+    const h = nowMs - this.hostReportAt < 3500 ? this.hstats : {};
+    const freeze = isTransportFreeze({
+      sameStream,
+      prevFreezeCount,
+      nextFreezeCount,
+      prevDecoded: this.prevDecodedDelta,
+      prevHostFps: this.prevHostFps,
+      decoded,
+      hostFps: h.fps || 0,
+      lossPct: this.stats.lossPct || 0,
+      queueDrops: h.queueDrops || 0,
+    });
     if (pair) {
-      if (pair.currentRoundTripTime != null) this.stats.rtt = Math.round(pair.currentRoundTripTime * 1000 * 10) / 10;
+      if (this.selectedPair !== pairId) {
+        this.selectedPair = pairId;
+        this.rtt.reset();
+        this.adaptation?.reset_path();
+        this.lastIceResponses = undefined;
+        this.lastPathReport = -Infinity;
+        delete this.stats.rtt;
+      }
+      const fresh = pair.responsesReceived == null || this.lastIceResponses !== pair.responsesReceived ||
+        (pair.currentRoundTripTime != null && Math.round(pair.currentRoundTripTime * 10000) / 10 !== this.rtt.iceRttMs);
+      this.lastIceResponses = pair.responsesReceived;
+      const displayRtt = this.rtt.observeIce(fresh ? pair.currentRoundTripTime : undefined, nowMs);
+      if (fresh && pair.currentRoundTripTime > 0) this.adaptation?.observe_rtt(pair.currentRoundTripTime * 1000);
+      if (displayRtt != null) {
+        this.stats.rtt = displayRtt;
+        this.stats.rttSource = this.rtt.deliveryRtt(nowMs) != null ? 'ICE' : 'SCTP';
+      } else {
+        delete this.stats.rtt;
+        delete this.stats.rttSource;
+      }
       const lc = r.get(pair.localCandidateId);
       const rc = r.get(pair.remoteCandidateId);
       const remoteName = typeof this.hstats?.relayName === 'string' ? this.hstats.relayName : '';
       const relayed = lc?.candidateType === 'relay' || rc?.candidateType === 'relay' || !!remoteName || this.hstats?.relayFallback === true;
-      const lan = lc?.candidateType === 'host' && rc?.candidateType === 'host';
+      const isPriv = (ip?: string) => !!ip && (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip) || /\.local$/i.test(ip));
+      const lan = !relayed &&
+        (lc?.candidateType === 'host' || lc?.candidateType === 'prflx') &&
+        (rc?.candidateType === 'host' || rc?.candidateType === 'prflx') &&
+        (isPriv(lc?.address) || isPriv(rc?.address) || (lc?.candidateType === 'host' && rc?.candidateType === 'host'));
       const name = lc?.candidateType === 'relay' ? this.relayName : '';
       const fallback = (lc?.candidateType === 'relay' && this.relayFallback) || this.hstats?.relayFallback === true;
       const region = this.sig.welcome?.relays?.find(node => {
@@ -576,49 +836,82 @@ export class RemoteSession extends EventTarget {
         return (server && (Array.isArray(urls) ? urls : [urls]).some(u => u.split('?')[0] === server)) ||
           (rc?.candidateType === 'relay' && rc.address === node.host);
       });
-      if (this.hello?.caps?.videoRecovery && this.stats.rtt != null && performance.now() - this.lastPathReport > 1800) {
-        this.lastPathReport = performance.now();
-        this.ctl({ t: 'delivery', rtt: Math.max(1,Math.round(this.stats.rtt)), relayed: !!relayed });
+      if (this.hello?.caps?.videoRecovery && nowMs - this.lastPathReport > 1800) {
+        const pureIceRtt = this.rtt.deliveryRtt(nowMs);
+        if (pureIceRtt != null) {
+          this.lastPathReport = nowMs;
+          this.ctl({ t: 'delivery', rtt: pureIceRtt, relayed: !!relayed });
+        }
       }
+      this.stats.relayTransport = lc?.candidateType === 'relay' ? lc.relayProtocol?.toUpperCase() : undefined;
       const label = name || remoteName || (fallback ? '系统备用' : region?.name || '');
       this.stats.path = relayed ? (label ? '中转 · ' + label : '中转') : lan ? 'P2P · 局域网' : 'P2P 直连';
+      if (this.videoReceiver) {
+        this.jitterTargetMs = computeJitterBufferTargetMs({
+          lan,
+          rttMs: this.rtt.iceRttMs,
+          rtpJitterSec,
+          lossPct: this.stats.lossPct || 0,
+          freeze,
+          prevMs: this.jitterTargetMs,
+        });
+        this.applyJitterBuffer(this.videoReceiver, this.jitterTargetMs);
+      }
     }
     const time = performance.now();
-    const h = time - this.hostReportAt < 3500 ? this.hstats : {};
     this.stats.hostEncMs = h.encMs == null ? undefined : Math.round(h.encMs * 10) / 10;
     this.stats.hostMs = h.hostMs == null ? undefined : Math.round(h.hostMs * 10) / 10;
     this.stats.bwe = h.bwe;
-    if (!decoded || time - this.captureSampleAt > 2500) delete (this.stats as any).captureToDisplayMs;
-    this.stats.e2eMs = decoded > 0 && this.stats.hostMs != null && this.stats.rtt != null && this.stats.decodeMs != null && this.stats.jitterMs != null
+    if (!decoded || time - this.captureSampleAt > 2500) delete this.stats.captureToDisplayMs;
+    this.stats.e2eMs = decoded > 0 && this.stats.hostMs != null && this.stats.rtt != null && this.stats.rttSource === 'ICE' && this.stats.decodeMs != null && this.stats.jitterMs != null
       ? Math.round(this.stats.hostMs + this.stats.rtt / 2 + this.stats.jitterMs + this.stats.decodeMs + 500 / this.displayHz) : undefined;
     if (this.hello && this.pc?.getReceivers().some(rx => rx.track?.kind === 'video')) {
       if (this.picture.update(time, decoded, incoming, (h.sourceUpdates ?? h.encodedFrames ?? h.fps) > 1 || h.queueDrops > 0, !document.hidden)) this.refreshPicture(false);
       this.stats.picture = h.sourceUpdates === 0 && this.picture.state === 'moving' ? 'quiet' : this.picture.state;
-      // Automatic H.264 fallback: if connected >3.5 s on H.265/AV1 with <=1 decoded frame
-      // (or decoder stalled without producing usable picture dimensions), switch to universal H.264.
+      // Automatic H.264 fallback: only fire on genuine decoder failure — substantial RTP video
+      // bytes (>20 KB & >20 packets) received for >=6 s with 0 decoded frames and 0 videoWidth.
+      const videoWidth = this.videoElement?.videoWidth || 0;
+      const bytesReceived = this.previousSample?.bytes || 0;
+      const packetsReceived = this.previousSample?.received || 0;
+      if (this.totalFramesDecoded > 0 || videoWidth > 0) {
+        this.rtpVideoSince = 0;
+      } else if (bytesReceived > CODEC_FALLBACK_MIN_BYTES && packetsReceived > CODEC_FALLBACK_MIN_PACKETS) {
+        if (this.rtpVideoSince === 0) this.rtpVideoSince = time;
+      }
       const activeCodec = (this.stats.codec || this.vstate?.codec || this.requestedCodecs[0] || 'H264').toUpperCase();
       if (
-        !this.codecFallbackFired &&
-        !document.hidden &&
-        this.connectedAt > 0 &&
-        time - this.connectedAt >= 3500 &&
-        (this.totalFramesDecoded === 0 || (this.totalFramesDecoded <= 1 && !this.stats.res && (this.previousSample?.bytes || 0) > 20000)) &&
-        activeCodec !== 'H264' &&
-        this.requestedCodecs.some(c => c.toUpperCase() === 'H264')
+        shouldFallbackCodec({
+          alreadyFired: this.codecFallbackFired,
+          hidden: document.hidden,
+          connectedAt: this.connectedAt,
+          rtpReceivedAt: this.rtpVideoSince,
+          now: time,
+          bytesReceived,
+          packetsReceived,
+          totalFramesDecoded: this.totalFramesDecoded,
+          videoWidth,
+          activeCodec,
+          requestedCodecs: this.requestedCodecs,
+        })
       ) {
         this.codecFallbackFired = true;
         this.fire('codec-fallback', { from: activeCodec, to: 'H264', reason: 'no-frames-decoded' });
       }
     }
-    if (this.autoSize && this.adaptation && this.vstate && h.fps != null && this.hostReportAt !== this.lastAdaptedReport) {
+    if (!document.hidden && this.autoSize && this.adaptation && this.vstate && h.fps != null && this.hostReportAt !== this.lastAdaptedReport) {
       this.lastAdaptedReport = this.hostReportAt;
       const v = this.vstate;
-      const cadence = this.adaptation.delivery(this.desiredFPS, v.fps, v.w * v.h, Math.max(h.fps, h.sourceUpdates || 0), this.stats.fps,
+      const fallback = this.motionClarity && !h.motionFps && h.target > 0 && this.adaptation.motion_budget(
+        this.desiredFPS, v.w * v.h, h.target, h.kbps || 0, h.fps, /^(H265|HEVC|AV1)$/i.test(h.codec || v.codec),
+        (this.stats.lossPct || 0) >= 2 || h.queueDrops > 0 || h.queueMs >= 35);
+      const cadence = this.adaptation.delivery(this.desiredFPS, v.fps, v.w * v.h, h.fps, this.stats.fps || 0,
         h.kbps || 0, h.bwe || 0, this.stats.lossPct || 0, freeze, h.queueDrops || 0);
-      const resize = !this.textMode && !cadence && this.adaptation.sample(v.fps, h.fps, Math.max(h.encMs || 0, (h.hostMs || 0) - (h.sendMs || 0)), this.stats.decodeMs || 0,
+      const resize = !this.motionClarity && !this.textMode && !cadence && this.adaptation.sample(v.fps, h.fps, Math.max(h.encMs || 0, (h.hostMs || 0) - (h.sendMs || 0)), this.stats.decodeMs || 0,
         v.fps <= 24 ? (this.stats.lossPct || 0) : 0);
-      if (cadence || resize) this.setVideo({});
+      if (fallback || cadence || resize) this.setVideo({});
     }
+    if (advancedVideo) this.prevDecodedDelta = decoded;
+    if (h.fps != null) this.prevHostFps = h.fps;
     this.fire('stats', this.stats);
   }
 
@@ -642,6 +935,15 @@ export class RemoteSession extends EventTarget {
     this.auth = null;
     this.adaptation?.free();
     this.adaptation = null;
+    this.videoReceiver = null;
+    this.jitterTargetMs = 0;
+    this.appliedJitterMs = -1;
+    this.prevDecodedDelta = 0;
+    this.prevHostFps = 0;
+    this.lastAspect = null;
+    this.rtt.reset();
+    this.rtpVideoSince = 0;
+    this.videoElement = null;
     this.pendingIce = [];
     this.offs = [];
     for (const label of Object.keys(DC) as (keyof typeof DC)[]) this.ch[label] = null;

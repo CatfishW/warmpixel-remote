@@ -12,6 +12,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -171,7 +172,8 @@ typedef struct {
 @property(nonatomic) BOOL hevc;
 - (void)finishedFrame;
 - (uint64_t)changeSeq;
-@property(nonatomic) BOOL stopped;
+- (void)markDead;
+- (BOOL)isStopped;
 @property(nonatomic, strong) NSError *streamError;
 @property(nonatomic, strong) dispatch_semaphore_t startSem;
 @end
@@ -180,40 +182,102 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 
 @implementation WPRVideo {
 	_Atomic int _wantKey;
-    _Atomic uint64_t _changes;
-    unsigned _inFlight; // capture-queue owned
-    BOOL _pending;
-    BOOL _retryScheduled;
-    CMTime _pendingPTS;
-    int64_t _pendingCapture;
+	_Atomic uint64_t _changes;
+	_Atomic BOOL _stopped;
+	_Atomic BOOL _dead;
+	pthread_rwlock_t _cbLock;
+	BOOL _lowLatency;
+	BOOL _refineQP;
+	unsigned _inFlight; // capture-queue owned
+	BOOL _pending;
+	BOOL _retryScheduled;
+	CMTime _pendingPTS;
+	int64_t _pendingCapture;
 	uint8_t *_buf;
 	size_t _cap;
 }
 
+- (instancetype)init {
+	if ((self = [super init])) {
+		pthread_rwlock_init(&_cbLock, NULL);
+	}
+	return self;
+}
+
+- (BOOL)isStopped {
+	return atomic_load(&_stopped);
+}
+
+- (void)markDead {
+	atomic_store(&_stopped, YES);
+	pthread_rwlock_wrlock(&_cbLock);
+	atomic_store(&_dead, YES);
+	pthread_rwlock_unlock(&_cbLock);
+}
+
+- (BOOL)ensureBuf:(size_t)need {
+	if (need <= _cap) return YES;
+	size_t next = need * 2;
+	if (next < need) return NO;
+	uint8_t *nb = realloc(_buf, next);
+	if (!nb) return NO;
+	_buf = nb;
+	_cap = next;
+	return YES;
+}
+
+- (void)setMaxQP:(int)qp {
+	if (!self.session) return;
+	if (@available(macOS 12.0, *)) {
+		VTSessionSetProperty(self.session, kVTCompressionPropertyKey_MaxAllowedFrameQP, (__bridge CFNumberRef)@(qp));
+	}
+}
+
 - (BOOL)createEncoderWidth:(int)w height:(int)h error:(NSString **)msg {
 	CMVideoCodecType type = self.hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+	VTCompressionSessionRef s = NULL;
+	OSStatus st = -1;
+	BOOL lowLatency = NO;
+#if defined(__arm64__)
+	// On Apple Silicon, standard real-time hardware rate control encodes ~2x faster at 4K/Retina
+	// than EnableLowLatencyRateControl (which routes to a slower conferencing pipeline) and honors
+	// DataRateLimits + Min/MaxAllowedFrameQP for crisp desktop text.
+	NSDictionary *spec = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
+	st = VTCompressionSessionCreate(NULL, w, h, type, (__bridge CFDictionaryRef)spec, NULL, NULL, encode_done,
+	                                (__bridge void *)self, &s);
+#else
 	NSDictionary *spec = @{
 		(id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl : @YES,
 		(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
 	};
-	VTCompressionSessionRef s = NULL;
-	OSStatus st = VTCompressionSessionCreate(NULL, w, h, type, (__bridge CFDictionaryRef)spec, NULL, NULL, encode_done,
-	                                         (__bridge void *)self, &s);
-	BOOL lowLatency = st == noErr;
+	st = VTCompressionSessionCreate(NULL, w, h, type, (__bridge CFDictionaryRef)spec, NULL, NULL, encode_done,
+	                                (__bridge void *)self, &s);
+	lowLatency = st == noErr;
 	if (st != noErr) {
 		// HEVC low-latency mode is not available on every OS/GPU: fall back to normal real-time mode.
 		NSDictionary *spec2 = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
 		st = VTCompressionSessionCreate(NULL, w, h, type, (__bridge CFDictionaryRef)spec2, NULL, NULL, encode_done,
 		                                (__bridge void *)self, &s);
 	}
+#endif
 	if (st != noErr) {
 		*msg = [NSString stringWithFormat:@"VTCompressionSessionCreate failed (%d)", (int)st];
 		return NO;
 	}
+	_lowLatency = lowLatency;
+	_refineQP = NO;
 	OSStatus rt = VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
 	VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-	// Never let the encoder hold frames back (lookahead / pipelining adds a frame or more of latency).
+#if defined(__arm64__)
+	// Allow 2 frames in flight in the Apple Silicon hardware pipeline (zero B-frames) so 4K/Retina hits 60-120 FPS.
+	OSStatus md = VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(2));
+#else
+	// Never let the Intel encoder hold frames back; disable LTR to avoid client decoder stalls.
 	OSStatus md = VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(0));
+	if (@available(macOS 12.0, *)) {
+		VTSessionSetProperty(s, kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse);
+	}
+#endif
 	if (getenv("WPR_DEBUG")) fprintf(stderr, "wpr: encoder %s lowLatency=%d realtime=%d maxDelay=%d %dx%d\n", self.hevc ? "hevc" : "h264", lowLatency, (int)rt, (int)md, w, h);
 	if (self.hevc) {
 		VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
@@ -223,12 +287,21 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 			VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel);
 		VTSessionSetProperty(s, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
 	}
-	int fps = self.cfg.fps > 0 ? self.cfg.fps : 60;
+	int fps = self.cfg.fps > 0 ? MIN(240, self.cfg.fps) : 60;
 	VTSessionSetProperty(s, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
 	int gop = self.cfg.gop > 0 ? self.cfg.gop : 0x7fffffff;
 	VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(gop));
+#if !defined(__arm64__)
 	if (@available(macOS 12.0, *)) {
 		VTSessionSetProperty(s, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+	}
+#endif
+	// Bound QP so desktop text remains crisp during bursts without wasting bits on flat regions.
+	if (@available(macOS 13.0, *)) {
+		VTSessionSetProperty(s, kVTCompressionPropertyKey_MinAllowedFrameQP, (__bridge CFNumberRef)@(12));
+	}
+	if (@available(macOS 12.0, *)) {
+		VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxAllowedFrameQP, (__bridge CFNumberRef)@(36));
 	}
 	VTSessionSetProperty(s, kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
 	VTSessionSetProperty(s, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -242,21 +315,30 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 
 - (void)applyBitrate:(int)kbps {
 	if (!self.session || kbps <= 0) return;
+	wpr_video_cfg c = self.cfg;
+	c.bitrate_kbps = kbps;
+	self.cfg = c;
 	int64_t bps = (int64_t)kbps * 1000;
 	VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bps));
-	// Allow 1.5x burst over a tight 0.5 s window to prevent multi-frame spikes on Wi-Fi / 4G.
-	NSArray *limits = @[ @(bps * 3 / 32), @(0.5) ];
-	VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+	if (!_lowLatency) {
+		// Allow 1.8x burst over a tight 0.5 s window for sharp keyframes & smooth fast scrolling.
+		NSArray *limits = @[ @(bps * 9 / 80), @(0.5) ];
+		VTSessionSetProperty(self.session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+	}
 }
 
 - (void)applyFPS:(int)fps {
 	if (fps < 1) fps = 1;
 	if (fps > 240) fps = 240;
+	wpr_video_cfg c = self.cfg;
+	c.fps = fps;
+	self.cfg = c;
 	if (self.session) {
 		VTSessionSetProperty(self.session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
 	}
-	if (self.stream && self.streamConfig && !self.stopped) {
-		self.streamConfig.minimumFrameInterval = CMTimeMake(1, fps + 2);
+	if (self.stream && self.streamConfig && !atomic_load(&_stopped)) {
+		// 90% of nominal period avoids WindowServer beat-frequency frame drops.
+		self.streamConfig.minimumFrameInterval = CMTimeMake(9, fps * 10);
 		[self.stream updateConfiguration:self.streamConfig completionHandler:nil];
 	}
 }
@@ -265,58 +347,76 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	atomic_store(&_wantKey, 1);
 	// If the screen is static no new frame may arrive; re-encode the last one promptly (8 ms).
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), self.queue, ^{
-		if (self.stopped || !atomic_load(&self->_wantKey) || !self.last) return;
-		[self encode:self.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock())];
+		if (atomic_load(&self->_stopped) || !atomic_load(&self->_wantKey) || !self.last) return;
+		[self encode:self.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock()) refine:NO];
 	});
 }
 
-- (void)encode:(CVPixelBufferRef)pb captureUs:(int64_t)cap pts:(CMTime)pts {
-	if (!self.session || self.stopped) return;
-    BOOL ready=wprVideoReady(self.handle)!=0;
-    if (_inFlight >= 1 || !ready) {
-        _pending = YES;
-        _pendingPTS = pts;
-        _pendingCapture = cap;
-        if (!ready && !_retryScheduled) {
-            _retryScheduled=YES;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_MSEC),self.queue,^{
-                self->_retryScheduled=NO;
-                if(!self.stopped && self->_pending && self.last)
-                    [self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS];
-            });
-        }
-        return;
-    }
-    _pending = NO;
-    NSDictionary *props = nil;
+- (void)encode:(CVPixelBufferRef)pb captureUs:(int64_t)cap pts:(CMTime)pts refine:(BOOL)refine {
+	if (!self.session || atomic_load(&_stopped)) return;
+	pthread_rwlock_rdlock(&_cbLock);
+	BOOL ready = !atomic_load(&_dead) && (wprVideoReady(self.handle) != 0);
+	pthread_rwlock_unlock(&_cbLock);
+#if defined(__arm64__)
+	unsigned maxInFlight = self.cfg.fps >= 60 ? 2 : 1;
+#else
+	unsigned maxInFlight = self.cfg.fps >= 90 ? 2 : 1;
+#endif
+	if (_inFlight >= maxInFlight || !ready) {
+		_pending = YES;
+		_pendingPTS = pts;
+		_pendingCapture = cap;
+		if (!ready && !_retryScheduled) {
+			_retryScheduled = YES;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_MSEC), self.queue, ^{
+				self->_retryScheduled = NO;
+				if (!atomic_load(&self->_stopped) && self->_pending && self.last)
+					[self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS refine:NO];
+			});
+		}
+		return;
+	}
+	_pending = NO;
+	if (refine && !_refineQP) {
+		// Tighten max QP for static desktop refinement so fine text snaps to crisp quality.
+		[self setMaxQP:20];
+		_refineQP = YES;
+	} else if (!refine && _refineQP) {
+		[self setMaxQP:36];
+		_refineQP = NO;
+	}
+	NSDictionary *props = nil;
 	if (atomic_exchange(&_wantKey, 0)) {
 		props = @{(id)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES};
 	}
 	frame_ref *ref = malloc(sizeof(frame_ref));
-	if (!ref) { if (props) atomic_store(&_wantKey,1); return; }
-    _inFlight++;
+	if (!ref) {
+		if (props) atomic_store(&_wantKey, 1);
+		return;
+	}
+	_inFlight++;
 	ref->capture_us = cap;
 	ref->submit_us = wpr_now_us();
 	OSStatus st = VTCompressionSessionEncodeFrame(self.session, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)props, ref, NULL);
 	if (st != noErr) {
-        _inFlight--;
+		_inFlight--;
 		free(ref);
 		if (props) atomic_store(&_wantKey, 1);
 	}
 }
 
-- (uint64_t)changeSeq {return atomic_load(&_changes);}
+- (uint64_t)changeSeq { return atomic_load(&_changes); }
 
 - (void)finishedFrame {
-    dispatch_async(self.queue, ^{
-        if (self->_inFlight) self->_inFlight--;
-        if (self->_pending && self.last && !self.stopped)
-            [self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS];
-    });
+	dispatch_async(self.queue, ^{
+		if (self->_inFlight) self->_inFlight--;
+		if (self->_pending && self.last && !atomic_load(&self->_stopped))
+			[self encode:self.last captureUs:self->_pendingCapture pts:self->_pendingPTS refine:NO];
+	});
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
-	if (type != SCStreamOutputTypeScreen || self.stopped) return;
+	if (type != SCStreamOutputTypeScreen || atomic_load(&_stopped)) return;
 	CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
 	if (atts && CFArrayGetCount(atts) > 0) {
 		NSDictionary *a = (__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0);
@@ -330,20 +430,29 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	CVPixelBufferRetain(pb);
 	if (self.last) CVPixelBufferRelease(self.last);
 	self.last = pb;
-    atomic_fetch_add(&_changes,1);
-	[self encode:pb captureUs:cap pts:pts];
+	atomic_fetch_add(&_changes, 1);
+	[self encode:pb captureUs:cap pts:pts refine:NO];
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
 	NSLog(@"wpr: capture stopped: %@", error);
 	self.streamError = error;
 	if (self.startSem) dispatch_semaphore_signal(self.startSem); // unblock a start that is still waiting
-	if (!self.stopped) wprOnVideoStopped(self.handle, (char *)(error.localizedDescription ?: @"capture stopped").UTF8String);
+	pthread_rwlock_rdlock(&_cbLock);
+	if (!atomic_load(&_dead) && !atomic_load(&_stopped)) {
+		wprOnVideoStopped(self.handle, (char *)(error.localizedDescription ?: @"capture stopped").UTF8String);
+	}
+	pthread_rwlock_unlock(&_cbLock);
 }
 
 - (void)deliver:(CMSampleBufferRef)sb ref:(frame_ref *)ref {
-	if (self.stopped) return;
+	if (atomic_load(&_stopped)) return;
 	CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
+	if (!fmt) return;
+	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+	if (!bb) return;
+	size_t total = CMBlockBufferGetDataLength(bb);
+	if (total == 0) return;
 	BOOL key = YES;
 	CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
 	if (atts && CFArrayGetCount(atts) > 0) {
@@ -352,8 +461,6 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 		if (CFDictionaryGetValueIfPresent(a, kCMSampleAttachmentKey_NotSync, (const void **)&notSync) && notSync == kCFBooleanTrue)
 			key = NO;
 	}
-	CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
-	size_t total = CMBlockBufferGetDataLength(bb);
 	size_t need = total + 1024;
 	int nalLen = 4;
 	size_t psCount = 0;
@@ -362,29 +469,28 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	} else {
 		CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &psCount, &nalLen);
 	}
+	if (nalLen < 1 || nalLen > 4) return;
 	if (key) {
 		for (size_t i = 0; i < psCount; i++) {
-			const uint8_t *p;
-			size_t n;
+			const uint8_t *p = NULL;
+			size_t n = 0;
 			OSStatus st = self.hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &p, &n, NULL, NULL)
 			                        : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &p, &n, NULL, NULL);
-			if (st == noErr) need += n + 4;
+			if (st == noErr && p) need += n + 4;
 		}
 	}
 	need += total / 2; // start codes may be longer than short length prefixes
-	if (need > _cap) {
-		_cap = need * 2;
-		_buf = realloc(_buf, _cap);
-	}
+	if (![self ensureBuf:need]) return;
 	size_t off = 0;
 	static const uint8_t sc[4] = {0, 0, 0, 1};
 	if (key) {
 		for (size_t i = 0; i < psCount; i++) {
-			const uint8_t *p;
-			size_t n;
+			const uint8_t *p = NULL;
+			size_t n = 0;
 			OSStatus st = self.hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &p, &n, NULL, NULL)
 			                        : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &p, &n, NULL, NULL);
-			if (st != noErr) continue;
+			if (st != noErr || !p || n == 0) continue;
+			if (![self ensureBuf:off + 4 + n]) return;
 			memcpy(_buf + off, sc, 4);
 			off += 4;
 			memcpy(_buf + off, p, n);
@@ -396,11 +502,15 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 	char *ptr = NULL;
 	size_t lengthAtOffset = 0;
 	uint8_t *tmp = NULL;
-	if (CMBlockBufferGetDataPointer(bb, 0, &lengthAtOffset, NULL, &ptr) == kCMBlockBufferNoErr && lengthAtOffset == total) {
+	if (CMBlockBufferGetDataPointer(bb, 0, &lengthAtOffset, NULL, &ptr) == kCMBlockBufferNoErr && ptr && lengthAtOffset == total) {
 		src = (uint8_t *)ptr;
 	} else {
 		tmp = malloc(total);
-		CMBlockBufferCopyDataBytes(bb, 0, total, tmp);
+		if (!tmp) return;
+		if (CMBlockBufferCopyDataBytes(bb, 0, total, tmp) != kCMBlockBufferNoErr) {
+			free(tmp);
+			return;
+		}
 		src = tmp;
 	}
 	size_t pos = 0;
@@ -409,9 +519,9 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 		for (int i = 0; i < nalLen; i++) n = (n << 8) | src[pos + i];
 		pos += nalLen;
 		if (n == 0 || pos + n > total) break;
-		if (off + 4 + n > _cap) {
-			_cap = (off + 4 + n) * 2;
-			_buf = realloc(_buf, _cap);
+		if (![self ensureBuf:off + 4 + n]) {
+			if (tmp) free(tmp);
+			return;
 		}
 		memcpy(_buf + off, sc, 4);
 		off += 4;
@@ -420,11 +530,17 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 		pos += n;
 	}
 	if (tmp) free(tmp);
+	if (off == 0) return;
 	int32_t enc_us = (int32_t)(wpr_now_us() - ref->submit_us);
-	wprOnVideo(self.handle, _buf, (int)off, key ? 1 : 0, ref->capture_us, enc_us);
+	pthread_rwlock_rdlock(&_cbLock);
+	if (!atomic_load(&_dead)) {
+		wprOnVideo(self.handle, _buf, (int)off, key ? 1 : 0, ref->capture_us, enc_us);
+	}
+	pthread_rwlock_unlock(&_cbLock);
 }
 
 - (void)dealloc {
+	pthread_rwlock_destroy(&_cbLock);
 	if (_buf) free(_buf);
 }
 @end
@@ -444,7 +560,25 @@ static void encode_done(void *outputRef, void *sourceRef, OSStatus status, VTEnc
 int wpr_codec_supported(int codec) {
 	if (codec == WPR_CODEC_H264) return 1;
 	if (codec == WPR_CODEC_HEVC) {
-		return VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? 1 : 0; // Apple silicon / T2 Macs all encode HEVC in hardware
+		static int hevc_hw_enc = 0;
+		static dispatch_once_t once;
+		dispatch_once(&once, ^{
+			CFArrayRef list = NULL;
+			if (VTCopyVideoEncoderList(NULL, &list) == noErr && list) {
+				CFIndex count = CFArrayGetCount(list);
+				for (CFIndex i = 0; i < count; i++) {
+					NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+					NSNumber *ct = info[(__bridge NSString *)kVTVideoEncoderList_CodecType];
+					NSNumber *hw = info[(__bridge NSString *)kVTVideoEncoderList_IsHardwareAccelerated];
+					if (ct && (CMVideoCodecType)ct.unsignedIntValue == kCMVideoCodecType_HEVC && hw.boolValue) {
+						hevc_hw_enc = 1;
+						break;
+					}
+				}
+				CFRelease(list);
+			}
+		});
+		return hevc_hw_enc;
 	}
 	return 0; // no AV1 hardware encoder on current Macs
 }
@@ -486,8 +620,8 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		if (mode) CGDisplayModeRelease(mode);
 		int w = cfg->width > 0 ? cfg->width : nativeW;
 		int hh = cfg->height > 0 ? cfg->height : nativeH;
-		w &= ~1;
-		hh &= ~1;
+		w = MAX(2, w & ~1);
+		hh = MAX(2, hh & ~1);
 
 		NSString *msg = nil;
 		if (![v createEncoderWidth:w height:hh error:&msg]) {
@@ -497,15 +631,16 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		SCStreamConfiguration *sc = [SCStreamConfiguration new];
 		sc.width = w;
 		sc.height = hh;
-		int fps = cfg->fps > 0 ? cfg->fps : 60;
-		// Slight headroom (+2 Hz) avoids DisplayLink beat-frequency frame drops at 60/120 Hz.
-		sc.minimumFrameInterval = CMTimeMake(1, fps + 2);
+		int fps = cfg->fps > 0 ? MIN(240, cfg->fps) : 60;
+		// 90% of nominal period avoids WindowServer beat-frequency frame drops at 60/120 Hz.
+		sc.minimumFrameInterval = CMTimeMake(9, fps * 10);
 		sc.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 		sc.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
-        sc.colorSpaceName = kCGColorSpaceITUR_709;
-        if (@available(macOS 15.0, *)) sc.captureDynamicRange = SCCaptureDynamicRangeSDR;
+		sc.colorSpaceName = kCGColorSpaceITUR_709;
+		if (@available(macOS 15.0, *)) sc.captureDynamicRange = SCCaptureDynamicRangeSDR;
 		sc.showsCursor = cfg->show_cursor ? YES : NO;
-		sc.queueDepth = 2;
+		// Deep IOSurface pool prevents capture stalls while self.last + 2 VT frames are in flight.
+		sc.queueDepth = 8;
 		sc.scalesToFit = YES;
 		if (@available(macOS 14.0, *)) {
 			sc.preservesAspectRatio = YES;
@@ -516,6 +651,12 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		NSError *addErr = nil;
 		if (![v.stream addStreamOutput:v type:SCStreamOutputTypeScreen sampleHandlerQueue:v.queue error:&addErr]) {
 			set_err(err, errlen, addErr.localizedDescription);
+			[v markDead];
+			if (v.session) {
+				VTCompressionSessionInvalidate(v.session);
+				CFRelease(v.session);
+				v.session = NULL;
+			}
 			return 0;
 		}
 		__block NSError *startErr = nil;
@@ -532,7 +673,7 @@ int64_t wpr_video_start(const wpr_video_cfg *cfg, uintptr_t h, char *err, int er
 		if (startErr || v.streamError || timedOut || !started) {
 			NSError *e3 = startErr ?: v.streamError;
 			set_err(err, errlen, e3 ? e3.localizedDescription : @"capture did not start (timeout)");
-			v.stopped = YES;
+			[v markDead];
 			[v.stream stopCaptureWithCompletionHandler:^(NSError *e4){}];
 			if (v.session) {
 				VTCompressionSessionInvalidate(v.session);
@@ -562,11 +703,13 @@ static WPRVideo *video_obj(int64_t s) {
 uint64_t wpr_video_change_seq(int64_t s) {return [video_obj(s) changeSeq];}
 
 void wpr_video_refresh(int64_t s) {
-    WPRVideo *v=video_obj(s);
-    if (!v) return;
-    dispatch_async(v.queue,^{
-        if (v.last && !v.stopped) [v encode:v.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock())];
-    });
+	WPRVideo *v = video_obj(s);
+	if (!v) return;
+	dispatch_async(v.queue, ^{
+		if (v.last && ![v isStopped]) {
+			[v encode:v.last captureUs:wpr_now_us() pts:CMClockGetTime(CMClockGetHostTimeClock()) refine:YES];
+		}
+	});
 }
 
 void wpr_video_keyframe(int64_t s) { [video_obj(s) requestKeyframe]; }
@@ -609,7 +752,7 @@ void wpr_video_stop(int64_t s) {
 	@synchronized([WPRVideo class]) {
 		[g_live removeObject:v];
 	}
-	v.stopped = YES;
+	[v markDead];
 	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 	[v.stream stopCaptureWithCompletionHandler:^(NSError *e) {
 		dispatch_semaphore_signal(sem);
@@ -636,52 +779,100 @@ void wpr_video_stop(int64_t s) {
 @property(nonatomic) uintptr_t handle;
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) dispatch_queue_t queue;
-@property(nonatomic) BOOL stopped;
+- (void)markDead;
 @end
 
 @implementation WPRAudio {
+	_Atomic BOOL _stopped;
+	_Atomic BOOL _dead;
+	pthread_rwlock_t _cbLock;
 	float *_interleaved;
 	size_t _cap;
 }
+- (instancetype)init {
+	if ((self = [super init])) {
+		pthread_rwlock_init(&_cbLock, NULL);
+	}
+	return self;
+}
+- (void)markDead {
+	atomic_store(&_stopped, YES);
+	pthread_rwlock_wrlock(&_cbLock);
+	atomic_store(&_dead, YES);
+	pthread_rwlock_unlock(&_cbLock);
+}
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
-	if (type != SCStreamOutputTypeAudio || self.stopped) return;
+	if (type != SCStreamOutputTypeAudio || atomic_load(&_stopped)) return;
 	CMItemCount frames = CMSampleBufferGetNumSamples(sb);
 	if (frames <= 0) return;
 	size_t ablSize = 0;
-	CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
+	OSStatus szSt = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
+	if (szSt != noErr || ablSize < sizeof(AudioBufferList)) return;
 	AudioBufferList *abl = malloc(ablSize);
+	if (!abl) return;
 	CMBlockBufferRef block = NULL;
 	OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, NULL, abl, ablSize, NULL, NULL,
 	                                                                      kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
-	if (st == noErr) {
-		const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sb));
+	if (st == noErr && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData != NULL) {
+		CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
+		const AudioStreamBasicDescription *asbd = fmt ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
 		BOOL nonInterleaved = asbd && (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved);
-		size_t need = (size_t)frames * 2;
-		if (need > _cap) {
-			_cap = need * 2;
-			_interleaved = realloc(_interleaved, _cap * sizeof(float));
-		}
-		if (nonInterleaved && abl->mNumberBuffers >= 1) {
-			float *l = abl->mBuffers[0].mData;
-			float *r = abl->mNumberBuffers > 1 ? abl->mBuffers[1].mData : l;
-			for (CMItemCount i = 0; i < frames; i++) {
-				_interleaved[2 * i] = l[i];
-				_interleaved[2 * i + 1] = r[i];
+		CMItemCount count = 0;
+		if (nonInterleaved) {
+			size_t lCount = abl->mBuffers[0].mDataByteSize / sizeof(float);
+			size_t avail = lCount;
+			if (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData != NULL) {
+				size_t rCount = abl->mBuffers[1].mDataByteSize / sizeof(float);
+				if (rCount < avail) avail = rCount;
 			}
-		} else if (abl->mNumberBuffers >= 1) {
+			count = frames < (CMItemCount)avail ? frames : (CMItemCount)avail;
+		} else {
 			UInt32 ch = abl->mBuffers[0].mNumberChannels;
-			float *s = abl->mBuffers[0].mData;
-			for (CMItemCount i = 0; i < frames; i++) {
-				_interleaved[2 * i] = s[i * ch];
-				_interleaved[2 * i + 1] = ch > 1 ? s[i * ch + 1] : s[i * ch];
+			if (ch >= 1) {
+				size_t avail = abl->mBuffers[0].mDataByteSize / (sizeof(float) * ch);
+				count = frames < (CMItemCount)avail ? frames : (CMItemCount)avail;
 			}
 		}
-		wprOnAudio(self.handle, _interleaved, (int)frames);
+		if (count > 0) {
+			size_t need = (size_t)count * 2;
+			if (need > _cap) {
+				size_t next = need * 2;
+				float *nb = next >= need ? realloc(_interleaved, next * sizeof(float)) : NULL;
+				if (!nb) {
+					if (block) CFRelease(block);
+					free(abl);
+					return;
+				}
+				_interleaved = nb;
+				_cap = next;
+			}
+			if (nonInterleaved) {
+				float *l = abl->mBuffers[0].mData;
+				float *r = (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData != NULL) ? abl->mBuffers[1].mData : l;
+				for (CMItemCount i = 0; i < count; i++) {
+					_interleaved[2 * i] = l[i];
+					_interleaved[2 * i + 1] = r[i];
+				}
+			} else {
+				UInt32 ch = abl->mBuffers[0].mNumberChannels;
+				float *s = abl->mBuffers[0].mData;
+				for (CMItemCount i = 0; i < count; i++) {
+					_interleaved[2 * i] = s[i * ch];
+					_interleaved[2 * i + 1] = ch > 1 ? s[i * ch + 1] : s[i * ch];
+				}
+			}
+			pthread_rwlock_rdlock(&_cbLock);
+			if (!atomic_load(&_dead)) {
+				wprOnAudio(self.handle, _interleaved, (int)count);
+			}
+			pthread_rwlock_unlock(&_cbLock);
+		}
 	}
 	if (block) CFRelease(block);
 	free(abl);
 }
 - (void)dealloc {
+	pthread_rwlock_destroy(&_cbLock);
 	if (_interleaved) free(_interleaved);
 }
 @end
@@ -740,12 +931,13 @@ int64_t wpr_audio_start(uintptr_t h, char *err, int errlen) {
 }
 
 void wpr_audio_stop(int64_t s) {
+	if (!s) return;
 	WPRAudio *a = (__bridge WPRAudio *)(void *)(uintptr_t)s;
 	@synchronized([WPRAudio class]) {
 		if (![g_audio containsObject:a]) return;
 		[g_audio removeObject:a];
 	}
-	a.stopped = YES;
+	[a markDead];
 	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 	[a.stream stopCaptureWithCompletionHandler:^(NSError *e) {
 		dispatch_semaphore_signal(sem);
@@ -760,8 +952,34 @@ void wpr_audio_stop(int64_t s) {
 @property(nonatomic) uintptr_t handle;
 @property(nonatomic, strong) dispatch_source_t timer;
 @property(nonatomic) uint64_t lastHash;
+- (void)markDead;
+- (void)emitRGBA:(uint8_t *)buf width:(int)w height:(int)h hotX:(int)hx hotY:(int)hy;
 @end
-@implementation WPRCursor
+@implementation WPRCursor {
+	_Atomic BOOL _dead;
+	pthread_rwlock_t _cbLock;
+}
+- (instancetype)init {
+	if ((self = [super init])) {
+		pthread_rwlock_init(&_cbLock, NULL);
+	}
+	return self;
+}
+- (void)markDead {
+	pthread_rwlock_wrlock(&_cbLock);
+	atomic_store(&_dead, YES);
+	pthread_rwlock_unlock(&_cbLock);
+}
+- (void)emitRGBA:(uint8_t *)buf width:(int)w height:(int)h hotX:(int)hx hotY:(int)hy {
+	pthread_rwlock_rdlock(&_cbLock);
+	if (!atomic_load(&_dead)) {
+		wprOnCursor(self.handle, buf, w, h, hx, hy);
+	}
+	pthread_rwlock_unlock(&_cbLock);
+}
+- (void)dealloc {
+	pthread_rwlock_destroy(&_cbLock);
+}
 @end
 
 static uint64_t fnv(const uint8_t *p, size_t n) {
@@ -787,6 +1005,7 @@ static void cursor_tick(WPRCursor *c) {
 		if (!cg) return;
 		size_t bytes = (size_t)w * h * 4;
 		uint8_t *buf = calloc(1, bytes);
+		if (!buf) return;
 		CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
 		CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
 		CGColorSpaceRelease(cs);
@@ -809,7 +1028,7 @@ static void cursor_tick(WPRCursor *c) {
 					buf[i + 2] = (uint8_t)MIN(255, buf[i + 2] * 255 / a);
 				}
 			}
-			wprOnCursor(c.handle, buf, w, h, (int)(hot.x * scale), (int)(hot.y * scale));
+			[c emitRGBA:buf width:w height:h hotX:(int)(hot.x * scale) hotY:(int)(hot.y * scale)];
 		}
 		free(buf);
 	}
@@ -837,12 +1056,14 @@ int64_t wpr_cursor_start(uintptr_t h) {
 }
 
 void wpr_cursor_stop(int64_t s) {
+	if (!s) return;
 	WPRCursor *c = (__bridge WPRCursor *)(void *)(uintptr_t)s;
 	@synchronized([WPRCursor class]) {
 		if (![g_cursors containsObject:c]) return;
-		dispatch_source_cancel(c.timer);
 		[g_cursors removeObject:c];
 	}
+	[c markDead];
+	dispatch_source_cancel(c.timer);
 }
 
 int wpr_cursor_pos(int32_t *x, int32_t *y, int32_t *visible) {
@@ -881,6 +1102,7 @@ static void input_setup(void) {
 }
 
 static void post(CGEventRef e) {
+	if (!e) return;
 	CGEventSetIntegerValueField(e, kCGEventSourceUserData, WPR_EVENT_MAGIC);
 	CGEventPost(kCGHIDEventTap, e);
 	CFRelease(e);
@@ -888,6 +1110,7 @@ static void post(CGEventRef e) {
 
 static CGPoint cursor_now(void) {
 	CGEventRef e = CGEventCreate(NULL);
+	if (!e) return CGPointZero;
 	CGPoint p = CGEventGetLocation(e);
 	CFRelease(e);
 	return p;
@@ -919,6 +1142,7 @@ static void move_to(CGPoint p, int dx, int dy) {
 		b = kCGMouseButtonCenter;
 	}
 	CGEventRef e = CGEventCreateMouseEvent(g_src, t, p, b);
+	if (!e) return;
 	CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, dx);
 	CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, dy);
 	CGEventSetFlags(e, g_flags);
@@ -947,46 +1171,53 @@ void wpr_mouse_rel(int32_t dx, int32_t dy) {
 	});
 }
 
+static void mouse_button_on_inq(int button, int down) {
+	if (button < 0 || button >= 31) return;
+	CGPoint p = cursor_now();
+	CGEventType t;
+	CGMouseButton b;
+	switch (button) {
+	case 0:
+		t = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+		b = kCGMouseButtonLeft;
+		break;
+	case 1:
+		t = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+		b = kCGMouseButtonRight;
+		break;
+	default:
+		t = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+		b = button == 2 ? kCGMouseButtonCenter : (CGMouseButton)button; // 3 = back, 4 = forward
+		break;
+	}
+	if (down) {
+		double now = CFAbsoluteTimeGetCurrent();
+		double dist = hypot(p.x - g_last_down_pt.x, p.y - g_last_down_pt.y);
+		if (button == g_last_btn && now - g_last_down_t < NSEvent.doubleClickInterval && dist < 5) {
+			g_click_count = g_click_count >= 3 ? 1 : g_click_count + 1;
+		} else {
+			g_click_count = 1;
+		}
+		g_last_down_t = now;
+		g_last_down_pt = p;
+		g_last_btn = button;
+		g_buttons |= (1u << button);
+	} else {
+		g_buttons &= ~(1u << button);
+	}
+	CGEventRef e = CGEventCreateMouseEvent(g_src, t, p, b);
+	if (!e) return;
+	CGEventSetIntegerValueField(e, kCGMouseEventClickState, g_click_count ? g_click_count : 1);
+	CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button == 2 ? 2 : button);
+	CGEventSetFlags(e, g_flags);
+	post(e);
+}
+
 void wpr_mouse_button(int button, int down) {
+	if (button < 0 || button >= 31) return;
 	input_setup();
 	dispatch_async(g_inq, ^{
-		CGPoint p = cursor_now();
-		CGEventType t;
-		CGMouseButton b;
-		switch (button) {
-		case 0:
-			t = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
-			b = kCGMouseButtonLeft;
-			break;
-		case 1:
-			t = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
-			b = kCGMouseButtonRight;
-			break;
-		default:
-			t = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
-			b = button == 2 ? kCGMouseButtonCenter : (CGMouseButton)button; // 3 = back, 4 = forward
-			break;
-		}
-		if (down) {
-			double now = CFAbsoluteTimeGetCurrent();
-			double dist = hypot(p.x - g_last_down_pt.x, p.y - g_last_down_pt.y);
-			if (button == g_last_btn && now - g_last_down_t < NSEvent.doubleClickInterval && dist < 5) {
-				g_click_count = g_click_count >= 3 ? 1 : g_click_count + 1;
-			} else {
-				g_click_count = 1;
-			}
-			g_last_down_t = now;
-			g_last_down_pt = p;
-			g_last_btn = button;
-			g_buttons |= (1u << button);
-		} else {
-			g_buttons &= ~(1u << button);
-		}
-		CGEventRef e = CGEventCreateMouseEvent(g_src, t, p, b);
-		CGEventSetIntegerValueField(e, kCGMouseEventClickState, g_click_count ? g_click_count : 1);
-		CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button == 2 ? 2 : button);
-		CGEventSetFlags(e, g_flags);
-		post(e);
+		mouse_button_on_inq(button, down);
 	});
 }
 
@@ -994,6 +1225,7 @@ void wpr_mouse_wheel(int32_t dx, int32_t dy) {
 	input_setup();
 	dispatch_async(g_inq, ^{
 		CGEventRef e = CGEventCreateScrollWheelEvent2(g_src, kCGScrollEventUnitPixel, 2, -dy, -dx, 0);
+		if (!e) return;
 		CGEventSetIntegerValueField(e, kCGScrollWheelEventIsContinuous, 1);
 		CGEventSetFlags(e, g_flags);
 		post(e);
@@ -1011,27 +1243,32 @@ static CGEventFlags flag_for(uint32_t kc) {
 	}
 }
 
+static void key_on_inq(uint32_t code, int down) {
+	if (code >= 128) return;
+	CGEventFlags f = flag_for(code);
+	if (code == 0x39) { // caps lock toggles on key down
+		if (down) g_flags ^= kCGEventFlagMaskAlphaShift;
+	} else if (f) {
+		// keep the flag while either left or right variant is held
+		g_keys[code] = down ? 1 : 0;
+		BOOL any = NO;
+		for (uint32_t k = 0; k < 128; k++)
+			if (g_keys[k] && flag_for(k) == f) any = YES;
+		if (any) g_flags |= f;
+		else g_flags &= ~f;
+	}
+	g_keys[code] = down ? 1 : 0;
+	CGEventRef e = CGEventCreateKeyboardEvent(g_src, (CGKeyCode)code, down ? true : false);
+	if (!e) return;
+	if (f || code == 0x39) CGEventSetType(e, kCGEventFlagsChanged);
+	CGEventSetFlags(e, g_flags | (CGEventGetFlags(e) & kCGEventFlagMaskNumericPad));
+	post(e);
+}
+
 void wpr_key(uint32_t code, int down) {
 	input_setup();
 	dispatch_async(g_inq, ^{
-		if (code >= 128) return;
-		CGEventFlags f = flag_for(code);
-		if (code == 0x39) { // caps lock toggles on key down
-			if (down) g_flags ^= kCGEventFlagMaskAlphaShift;
-		} else if (f) {
-			// keep the flag while either left or right variant is held
-			g_keys[code] = down ? 1 : 0;
-			BOOL any = NO;
-			for (uint32_t k = 0; k < 128; k++)
-				if (g_keys[k] && flag_for(k) == f) any = YES;
-			if (any) g_flags |= f;
-			else g_flags &= ~f;
-		}
-		g_keys[code] = down ? 1 : 0;
-		CGEventRef e = CGEventCreateKeyboardEvent(g_src, (CGKeyCode)code, down ? true : false);
-		if (f || code == 0x39) CGEventSetType(e, kCGEventFlagsChanged);
-		CGEventSetFlags(e, g_flags | (CGEventGetFlags(e) & kCGEventFlagMaskNumericPad));
-		post(e);
+		key_on_inq(code, down);
 	});
 }
 
@@ -1046,26 +1283,30 @@ void wpr_text(const char *utf8) {
 			unichar chars[16];
 			[s getCharacters:chars range:NSMakeRange(i, n)];
 			CGEventRef d = CGEventCreateKeyboardEvent(g_src, 0, true);
-			CGEventSetFlags(d, 0);
-			CGEventKeyboardSetUnicodeString(d, n, chars);
-			post(d);
+			if (d) {
+				CGEventSetFlags(d, 0);
+				CGEventKeyboardSetUnicodeString(d, n, chars);
+				post(d);
+			}
 			CGEventRef u = CGEventCreateKeyboardEvent(g_src, 0, false);
-			CGEventSetFlags(u, 0);
-			CGEventKeyboardSetUnicodeString(u, n, chars);
-			post(u);
+			if (u) {
+				CGEventSetFlags(u, 0);
+				CGEventKeyboardSetUnicodeString(u, n, chars);
+				post(u);
+			}
 		}
 	});
 }
 
 void wpr_release_all(void) {
 	input_setup();
-	for (uint32_t k = 0; k < 128; k++) {
-		if (g_keys[k]) wpr_key(k, 0);
-	}
-	for (int b = 0; b < 5; b++) {
-		if (g_buttons & (1u << b)) wpr_mouse_button(b, 0);
-	}
 	dispatch_async(g_inq, ^{
+		for (uint32_t k = 0; k < 128; k++) {
+			if (g_keys[k]) key_on_inq(k, 0);
+		}
+		for (int b = 0; b < 5; b++) {
+			if (g_buttons & (1u << b)) mouse_button_on_inq(b, 0);
+		}
 		g_flags &= kCGEventFlagMaskAlphaShift;
 	});
 }
@@ -1231,6 +1472,7 @@ uint8_t *wpr_clip_get_png(int *len) {
 		}
 		if (!d || d.length == 0) return NULL;
 		uint8_t *out = malloc(d.length);
+		if (!out) return NULL;
 		memcpy(out, d.bytes, d.length);
 		*len = (int)d.length;
 		return out;

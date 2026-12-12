@@ -1,0 +1,26 @@
+1 ICON "branding/remote.ico"
+1 24 "packaging/windows/app.manifest"
+1 VERSIONINFO
+ FILEVERSION @NUMERIC@
+ PRODUCTVERSION @NUMERIC@
+ FILEOS 0x40004
+ FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "CatfishW"
+      VALUE "FileDescription", "Warmpixel Remote desktop client and host"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "InternalName", "WarmpixelRemote"
+      VALUE "LegalCopyright", "Copyright 2026 CatfishW and the Warmpixel Remote contributors"
+      VALUE "ProductName", "Warmpixel Remote"
+      VALUE "ProductVersion", "@VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

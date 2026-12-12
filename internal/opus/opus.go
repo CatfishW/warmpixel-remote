@@ -1,3 +1,5 @@
+//go:build darwin || windows || (linux && !android)
+
 // Package opus is a minimal libopus encoder binding (48 kHz stereo, float input).
 package opus
 

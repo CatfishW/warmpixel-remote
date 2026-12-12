@@ -108,39 +108,49 @@ func discover(ctx context.Context, n Node) ([]webrtc.ICEServer, error) {
 
 // A relay candidate proves a real authenticated allocation, including TCP/TLS.
 // The temporary peer has no media or remote description and is always closed.
-func probe(ctx context.Context, servers []webrtc.ICEServer) error {
+func probeDetail(ctx context.Context, servers []webrtc.ICEServer) (time.Duration, bool, error) {
+	start := time.Now()
 	pc, e := webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: servers, ICETransportPolicy: webrtc.ICETransportPolicyRelay})
 	if e != nil {
-		return e
+		return 0, false, e
 	}
 	defer pc.Close()
-	result := make(chan bool, 1)
+	type outcome struct {
+		ok  bool
+		udp bool
+	}
+	result := make(chan outcome, 1)
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil || c.Typ == webrtc.ICECandidateTypeRelay {
 			select {
-			case result <- c != nil:
+			case result <- outcome{ok: c != nil, udp: c != nil && c.Protocol == webrtc.ICEProtocolUDP}:
 			default:
 			}
 		}
 	})
 	if _, e = pc.CreateDataChannel("check", nil); e != nil {
-		return e
+		return 0, false, e
 	}
 	offer, e := pc.CreateOffer(nil)
 	if e != nil {
-		return e
+		return 0, false, e
 	}
 	if e = pc.SetLocalDescription(offer); e != nil {
-		return e
+		return 0, false, e
 	}
 	select {
-	case ok := <-result:
-		if ok {
-			return nil
+	case out := <-result:
+		if out.ok {
+			return time.Since(start), out.udp, nil
 		}
 	case <-ctx.Done():
 	}
-	return errors.New("TURN 分配未成功")
+	return 0, false, errors.New("TURN 分配未成功")
+}
+
+func probe(ctx context.Context, servers []webrtc.ICEServer) error {
+	_, _, err := probeDetail(ctx, servers)
+	return err
 }
 
 func systemRoute(route Route) (Route, error) {

@@ -36,12 +36,13 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
       setBusy('同步设备中…');
       try {
         await syncAccount();
-        toast(`${tab === 'register' ? '注册成功，' : ''}已登录并同步（${loadDevices().length} 台）`, 'ok');
+        toast(`${tab === 'register' ? '注册成功，' : ''}已登录并同步（${loadDevices().length} 台设备）`, 'ok');
       } catch {
         toast(`${tab === 'register' ? '注册成功，' : ''}已登录（设备列表将在稍后同步）`, 'ok');
       }
       setPw('');
       setPw2('');
+      onClose();
     } catch (e: any) {
       toast(e.message || String(e), 'err');
     } finally {
@@ -127,7 +128,7 @@ export function AccountModal({ onClose }: { onClose: () => void }) {
         {busy || (tab === 'login' ? '登录' : '注册并登录')}
       </button>
       <div class="small dim" style={{ marginTop: 12, lineHeight: 1.6 }}>
-        登录后：保存的设备在你所有设备间自动同步；登录同一账号的电脑会自动出现在「我的设备」，免验证码直连。
+        登录后：所有连接过的设备在你登录此账号的电脑和手机间自动同步；登录同一账号的电脑和手机会自动出现在「我的设备」，免验证码直连。
         <br />
         密码只在本机用于派生密钥，不会发送到服务器；忘记密码将无法找回云端的加密设备列表（本地保存的不受影响）。
       </div>

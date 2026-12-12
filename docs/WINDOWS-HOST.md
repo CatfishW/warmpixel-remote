@@ -204,6 +204,26 @@ AcquireNextFrame ─CopyResource─▶ desk (BGRA) ─[cursor quad]─▶ comp
   - Writing images: `"PNG"` (raw bytes) plus `CF_DIB` (32 bpp, composited over
     white for apps that ignore alpha).
 
+## When the picture works but input does not
+
+Check the session badge and test a normal window such as Notepad first.
+A controller waiting for permissions requests another hello on its next
+ping. A persistently unavailable control channel triggers the existing
+connection recovery path. A view-only session stays view-only.
+
+If only elevated windows fail, use **以管理员身份重启** in the Windows
+host settings. Approve the Windows prompt locally with the same account,
+then reconnect. This elevates the whole host, including enabled file and
+terminal features. Use it only with trusted controllers. Quit from settings
+and launch normally to return to standard privileges. No elevated startup
+task is installed. Cancelling the prompt leaves the existing host running.
+
+Windows can reject input without reporting why. The host counts delivery
+failures across its shared input worker and warns recently active controllers
+without recording input contents. A warning does not prove a permission
+mismatch. Some applications ignore synthetic input even when Windows accepts
+it. Secure desktop prompts still require local interaction.
+
 ## Environment variables
 
 | Variable | Effect |
@@ -215,8 +235,9 @@ AcquireNextFrame ─CopyResource─▶ desk (BGRA) ─[cursor quad]─▶ comp
 
 ## Limitations and things to verify on real hardware
 
-This layer was cross-compiled only; nothing has been run on Windows yet.
-Highest-risk items first:
+The x64 noninteractive tests cover rejected input, the same-account restart
+handoff and permission replay. Interactive applications, the UAC prompt and
+ARM64 still need manual verification. Highest-risk items first:
 
 1. **Hardware MFT quirks.** Each vendor MFT (NVIDIA, AMD, Intel) needs checking
    for:

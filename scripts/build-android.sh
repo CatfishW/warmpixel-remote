@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 scripts/prepare-web.sh
 scripts/build-android-runtime.sh
+scripts/build-android-host.sh
 assets=apps/android/app/src/main/assets/web
 rm -rf "$assets"
 mkdir -p "$(dirname "$assets")"

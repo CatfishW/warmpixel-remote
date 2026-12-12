@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 package native
 
 // Linux key codes are evdev KEY_* values (X11 keycode = value + 8).

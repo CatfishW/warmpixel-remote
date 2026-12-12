@@ -71,3 +71,10 @@ func platformStatus(st host.Settings, online bool) {
 func platformNotify(title, body string) { native.AppNotify(title, body) }
 
 func platformSessions(n int, online bool) { native.AppSessions(n, online) }
+
+func platformStop() {}
+
+func platformShowUI() bool {
+	openURL("")
+	return true
+}

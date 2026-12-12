@@ -1,5 +1,5 @@
 import { browserIceServers, unsupportedTurn, normalizeNode, probeTurn, turnEndpoint, type RelayNode, type RelaySettings } from './turn.ts';
-import { toWS, type IceServerX } from './signal.ts';
+import { selectRegion, toWS, type IceServerX } from './signal.ts';
 
 type Route = { servers: RTCIceServer[]; force: boolean; name: string; fallback: boolean };
 
@@ -85,7 +85,7 @@ export function nodeServers(draft: RelayNode, signal: AbortSignal): Promise<RTCI
   return Promise.resolve([{ urls: n.address, username: n.username, credential: n.password }]);
 }
 
-export async function routeFor(cfg: RelaySettings, system: IceServerX[], signal: AbortSignal): Promise<Route> {
+export async function routeFor(cfg: RelaySettings, system: IceServerX[], signal: AbortSignal, regionId = ''): Promise<Route> {
   const n = cfg.nodes.find(item => item.id === cfg.active);
   const normal = { servers: system, name: '', force: cfg.force, fallback: false };
   const systemRoute = (fallback: boolean) => {
@@ -94,6 +94,16 @@ export async function routeFor(cfg: RelaySettings, system: IceServerX[], signal:
     if (cfg.force && !hasTurn) throw new Error(fallback ? '所选节点不可用，信令服务器也没有备用 TURN 中继' : '当前信令服务器没有提供 TURN 中继');
     return { ...normal, servers, fallback };
   };
+  // A manual selection applies to this reconnect only. It must not silently
+  // pick a different site, override a private relay or modify saved settings.
+  if (!n && regionId) {
+    if (!system.some(s => s.relay === regionId)) throw new Error('所选中继已下线，请重试自动选线');
+    const servers = browserIceServers(selectRegion(system, regionId));
+    if (!servers.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turns?:/i.test(u)))) {
+      throw new Error(unsupportedTurn);
+    }
+    return { ...normal, servers, force: true };
+  }
   if (!n) return systemRoute(false);
   try {
     const servers = browserIceServers(await nodeServers(n, signal));

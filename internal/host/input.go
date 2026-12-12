@@ -32,6 +32,9 @@ func (s *Session) onInput(b []byte) {
 	if len(b) == 0 || s.closed.Load() || s.caps.View {
 		return
 	}
+	if runtime.GOOS == "windows" {
+		s.inputActive.Store(true)
+	}
 	switch b[0] {
 	case inAbs:
 		if len(b) >= 5 {

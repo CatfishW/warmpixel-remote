@@ -110,7 +110,7 @@ export function browserIceServers(servers: RTCIceServer[], supportsTcp = support
 
 export const unsupportedTurn = '当前浏览器无法使用此 TURN 传输方式，请选择 UDP 或已启用 TLS 的节点';
 
-export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: AbortSignal): Promise<number> {
+export function probeTurnDetail(servers: RTCIceServer[], timeoutMs = 4500, signal?: AbortSignal): Promise<{ ms: number; udp: boolean }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new Error('测试已取消')); return; }
     if (!servers.length) { reject(new Error('节点没有提供 TURN 中继')); return; }
@@ -119,7 +119,7 @@ export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: Ab
     const start = performance.now();
     const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: 'relay' });
     let settled = false;
-    const finish = (error?: string) => {
+    const finish = (error?: string, udp = true) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -127,15 +127,21 @@ export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: Ab
       pc.onicecandidate = null;
       pc.onicegatheringstatechange = null;
       pc.close();
-      if (error) reject(new Error(error)); else resolve(Math.max(1, Math.round(performance.now() - start)));
+      if (error) reject(new Error(error)); else resolve({ ms: Math.max(1, Math.round(performance.now() - start)), udp });
     };
     const cancel = () => finish('测试已取消');
     const unavailable = '未能分配中继地址，请检查地址、传输方式和凭据';
     const timer = setTimeout(() => finish('中继分配超时，请检查网络和端口'), timeoutMs);
     signal?.addEventListener('abort', cancel, { once: true });
     pc.onicecandidate = ({ candidate }) => {
-      if (candidate?.type === 'relay' || / typ relay(?: |$)/.test(candidate?.candidate || '')) finish();
-      else if (!candidate) finish(unavailable);
+      if (candidate && (candidate.type === 'relay' || / typ relay(?: |$)/.test(candidate.candidate || ''))) {
+        const raw = candidate.candidate || '';
+        const hasUdpUrl = iceServers.some(s => (Array.isArray(s.urls) ? s.urls : [s.urls]).some(u => /^turn:/i.test(u) && !/transport=tcp/i.test(u)));
+        const isTcpCand = /\b(?:tcp|tcptype)\b/i.test(raw) || candidate.protocol === 'tcp';
+        // A TCP connection to TURN can still yield a UDP relay candidate.
+        const transport = (candidate as RTCIceCandidate & { relayProtocol?: string }).relayProtocol;
+        finish(undefined, transport ? transport === 'udp' : hasUdpUrl && !isTcpCand);
+      } else if (!candidate) finish(unavailable);
     };
     pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') finish(unavailable); };
     try {
@@ -143,4 +149,8 @@ export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: Ab
       void pc.createOffer().then(offer => pc.setLocalDescription(offer)).catch(() => finish(unavailable));
     } catch { finish(unavailable); }
   });
+}
+
+export function probeTurn(servers: RTCIceServer[], timeoutMs = 4500, signal?: AbortSignal): Promise<number> {
+  return probeTurnDetail(servers, timeoutMs, signal).then(r => r.ms);
 }

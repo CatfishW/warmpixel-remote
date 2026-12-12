@@ -1,14 +1,17 @@
-//! Loopback origin for WebKit's bundled iOS controller.
+//! Loopback origin for WebKit's bundled (and signed OTA-updated) iOS controller.
 use std::{
     ffi::{c_char, CStr},
     fs::File,
     io::{self, BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
-    sync::{mpsc::sync_channel, Arc, Mutex},
+    sync::{mpsc::sync_channel, Arc, Mutex, OnceLock, RwLock},
     thread,
     time::Duration,
 };
+
+static ACTIVE_ROOT: OnceLock<Arc<RwLock<PathBuf>>> = OnceLock::new();
+static ACTIVE_PORT: Mutex<Option<u16>> = Mutex::new(None);
 
 fn asset_path(root: &Path, uri: &str) -> Option<PathBuf> {
     let path = uri.strip_prefix('/')?.split('?').next()?;
@@ -30,7 +33,7 @@ fn asset_path(root: &Path, uri: &str) -> Option<PathBuf> {
     (file.starts_with(root) && file.is_file()).then_some(file)
 }
 
-fn serve(mut stream: TcpStream, root: &Path, origin: &str) -> io::Result<()> {
+fn serve(mut stream: TcpStream, root_lock: &RwLock<PathBuf>, origin: &str) -> io::Result<()> {
     use std::io::Read;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -39,9 +42,12 @@ fn serve(mut stream: TcpStream, root: &Path, origin: &str) -> io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut request = line.split_ascii_whitespace();
-    let file = (request.next() == Some("GET"))
-        .then(|| asset_path(root, request.next()?))
-        .flatten();
+    let root = root_lock.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let uri = (request.next() == Some("GET"))
+        .then(|| request.next())
+        .flatten()
+        .map(str::to_string);
+    let file = uri.as_deref().and_then(|u| asset_path(&root, u));
     let mut valid_host = false;
     loop {
         line.clear();
@@ -74,13 +80,18 @@ fn serve(mut stream: TcpStream, root: &Path, origin: &str) -> io::Result<()> {
         Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     };
-    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",file.metadata()?.len())?;
+    let cache = if uri.as_deref().is_some_and(|u| u.starts_with("/assets/")) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",file.metadata()?.len())?;
     io::copy(&mut file, &mut stream)?;
     Ok(())
 }
 
 /// # Safety
-/// root must be a valid NUL-terminated path for the embedded, read-only bundle.
+/// root must be a valid NUL-terminated path for the embedded or verified OTA bundle.
 #[no_mangle]
 pub unsafe extern "C" fn wpr_start_assets(root: *const c_char, preferred_port: u16) -> u16 {
     if root.is_null() {
@@ -95,6 +106,14 @@ pub unsafe extern "C" fn wpr_start_assets(root: *const c_char, preferred_port: u
     if !root.join("index.html").is_file() {
         return 0;
     }
+    let mut started = ACTIVE_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    let root_lock = ACTIVE_ROOT
+        .get_or_init(|| Arc::new(RwLock::new(root.clone())))
+        .clone();
+    *root_lock.write().unwrap_or_else(|e| e.into_inner()) = root;
+    if let Some(port) = *started {
+        return port;
+    }
     let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred_port))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
     else {
@@ -103,20 +122,92 @@ pub unsafe extern "C" fn wpr_start_assets(root: *const c_char, preferred_port: u
     let Ok(addr) = listener.local_addr() else {
         return 0;
     };
+    let port = addr.port();
+    *started = Some(port);
+    drop(started);
     thread::spawn(move || {
         let (tx, rx) = sync_channel::<TcpStream>(12);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..3 {
-            let (rx, root, origin) = (rx.clone(), root.clone(), addr.to_string());
+            let (rx, root_lock, origin) = (rx.clone(), root_lock.clone(), addr.to_string());
             thread::spawn(move || loop {
-                let stream = rx.lock().unwrap().recv();
+                let stream = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok(stream) = stream else { break };
-                let _ = serve(stream, &root, &origin);
+                let _ = serve(stream, &root_lock, &origin);
             });
         }
         for stream in listener.incoming().flatten() {
             let _ = tx.try_send(stream);
         }
     });
-    addr.port()
+    port
+}
+
+/// Atomically switch the live loopback asset server to a verified OTA bundle directory.
+/// # Safety
+/// root must be a valid NUL-terminated directory path containing index.html.
+#[no_mangle]
+pub unsafe extern "C" fn wpr_set_assets_root(root: *const c_char) -> i32 {
+    if root.is_null() {
+        return 0;
+    }
+    let Ok(path) = CStr::from_ptr(root).to_str() else {
+        return 0;
+    };
+    let Ok(dir) = Path::new(path).canonicalize() else {
+        return 0;
+    };
+    if !dir.join("index.html").is_file() {
+        return 0;
+    }
+    let Some(lock) = ACTIVE_ROOT.get() else {
+        return 0;
+    };
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::io::Read;
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn start_assets_is_idempotent_and_switches_root() {
+        let base = std::env::temp_dir().join(format!("wpr-assets-test-{}", std::process::id()));
+        let dir1 = base.join("v1");
+        let dir2 = base.join("v2");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir1.join("index.html"), "hello-v1").unwrap();
+        std::fs::write(dir2.join("index.html"), "hello-v2").unwrap();
+
+        let c1 = CString::new(dir1.to_str().unwrap()).unwrap();
+        let c2 = CString::new(dir2.to_str().unwrap()).unwrap();
+        let p1 = unsafe { wpr_start_assets(c1.as_ptr(), 0) };
+        assert!(p1 > 0);
+        assert!(http_get(p1, "/").ends_with("hello-v1"));
+
+        // Re-invoking wpr_start_assets (e.g. iOS UIScene reconnect) reuses the exact
+        // same loopback listener port and updates the active asset root cleanly.
+        let p2 = unsafe { wpr_start_assets(c2.as_ptr(), 0) };
+        assert_eq!(p1, p2);
+        assert!(http_get(p1, "/").ends_with("hello-v2"));
+
+        assert_eq!(unsafe { wpr_set_assets_root(c1.as_ptr()) }, 1);
+        assert!(http_get(p1, "/").ends_with("hello-v1"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

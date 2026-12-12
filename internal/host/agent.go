@@ -44,6 +44,7 @@ type Event struct {
 type Agent struct {
 	RelaySettings *relay.Store
 	systemRoutes  relay.SystemRoutes
+	nat           natManager
 	Cfg           *Config
 	Events        chan Event
 
@@ -85,7 +86,12 @@ type authOffer struct {
 type localDecision struct{ accept, view bool }
 
 type caps struct {
+	RelayID    string   `json:"relayId,omitempty"`
+	Motion     bool     `json:"motion,omitempty"`
 	Detail     bool     `json:"detail,omitempty"`
+	MatchRes   bool     `json:"matchRes,omitempty"`
+	AspectW    int      `json:"aspectW,omitempty"`
+	AspectH    int      `json:"aspectH,omitempty"`
 	AllRegions bool     `json:"allRegions,omitempty"`
 	FreshRoute bool     `json:"freshRoute,omitempty"`
 	ViewAuth   bool     `json:"viewAuth,omitempty"`
@@ -255,7 +261,8 @@ func (a *Agent) connect(ctx context.Context) error {
 			a.mu.Unlock()
 			log.Printf("online as %s", m.ID)
 			a.emit(Event{Type: "status", Online: true, ID: m.ID})
-			// Pre-warm system relay RTT ranking in the background so incoming sessions connect immediately.
+			// Pre-warm system relay RTT ranking + UPnP/NAT-PMP UDP mux in the background so incoming sessions punch P2P immediately.
+			go a.nat.ensure(ctx)
 			if len(m.ICE) > 1 {
 				iceCopy := append([]webrtc.ICEServer(nil), m.ICE...)
 				go func() {
@@ -599,17 +606,18 @@ func (a *Agent) sessionEnded(s *Session) {
 	if a.sessions[s.id] == s {
 		delete(a.sessions, s.id)
 	}
-	left := len(a.sessions)
-	lastController := !s.caps.View && s.connected.Load()
+	leftControl := 0
 	for _, other := range a.sessions {
 		if !other.caps.View {
-			lastController = false
-			break
+			leftControl++
 		}
 	}
+	lastController := !s.caps.View && s.connected.Load() && leftControl == 0
 	a.mu.Unlock()
-	a.emit(Event{Type: "session-end", Session: s.id, Name: s.name})
-	if left == 0 {
+	a.emit(Event{Type: "session-end", Session: s.id, Name: s.name, View: s.caps.View})
+	// View-only sessions stay completely silent on the host: never visibly rotate
+	// the on-screen code or lock the screen when a viewer disconnects.
+	if !s.caps.View && leftControl == 0 {
 		a.Cfg.MaybeRotateTemp(true)
 	}
 	if lastController && a.Cfg.Get().LockOnEnd {
@@ -633,7 +641,7 @@ func (a *Agent) dropController(ctl string) {
 	}
 }
 
-// Sessions lists live sessions for the UI.
+// Sessions lists all live sessions (including silent view-only sessions).
 func (a *Agent) Sessions() []map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -642,6 +650,33 @@ func (a *Agent) Sessions() []map[string]any {
 		out = append(out, s.info())
 	}
 	return out
+}
+
+// VisibleSessions lists live sessions shown in the host UI (excludes silent view-only sessions).
+func (a *Agent) VisibleSessions() []map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []map[string]any
+	for _, s := range a.sessions {
+		if s.caps.View {
+			continue
+		}
+		out = append(out, s.info())
+	}
+	return out
+}
+
+// ControlSessionCount counts interactive control sessions (excludes silent view-only sessions).
+func (a *Agent) ControlSessionCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, s := range a.sessions {
+		if !s.caps.View {
+			n++
+		}
+	}
+	return n
 }
 
 // Kick ends a session from the host side.

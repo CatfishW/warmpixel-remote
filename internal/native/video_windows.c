@@ -5,20 +5,20 @@
 //   DXGI Desktop Duplication ──CopyResource──▶ desk (BGRA)
 //        │ pointer shape/pos                     │ (+ cursor quad, if show_cursor) ─▶ comp
 //        ▼                                       ▼
-//   ID3D11VideoProcessor: BGRA → NV12, scale/letterbox, rotate  ─▶ NV12 ring texture
+//   ID3D11VideoProcessor: BGRA → NV12, scale/letterbox, rotate  ─▶ NV12 texture
 //        ▼
-//   Media Foundation hardware encoder MFT (async, D3D11-aware, low-latency, no B-frames)
+//   Direct NVENC D3D11 (nvEncodeAPI64.dll on NVIDIA x64, synchronous zero-buffer)
+//     └─ fallback: Media Foundation hardware encoder MFT (async, D3D11-aware)
+//     └─ fallback: Microsoft software H.264 MFT (CPU readback)
 //        ▼
 //   Annex-B with SPS/PPS(/VPS) on every IDR ─▶ wprOnVideo
 //
-// One high-priority capture thread owns duplication, conversion and ProcessInput;
-// async MFT events (NeedInput/HaveOutput) are handled on a second thread so encoded
-// frames are delivered the moment the encoder finishes, not on the next capture tick.
-// Fallback when no usable hardware MFT exists: Microsoft's software H.264 MFT fed
-// with NV12 read back from the GPU (or converted on the CPU if there is no video
-// processor at all).
+// One high-priority capture thread owns duplication, conversion and encoding; for
+// async MFT fallback, events (NeedInput/HaveOutput) run on a second thread so
+// encoded frames are delivered the moment the encoder finishes.
 #include "wpr_windows.h"
 #include "wpr_hdr_windows.h"
+#include "wpr_nvenc_windows.h"
 #include <dxgi1_6.h>
 
 #include <codecapi.h>
@@ -37,6 +37,11 @@ static const GUID WPR_GUID_NULL = WPR_GUID(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 static const GUID WPR_IID_ICodecAPI = WPR_GUID(0x901db4c7, 0x31ce, 0x41a2, 0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda);
 static const GUID WPR_MFT_ENUM_ADAPTER_LUID = WPR_GUID(0x1d39518c, 0xe220, 0x4da8, 0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1);
 static const GUID WPR_CAPI_LowLatency = WPR_GUID(STATIC_CODECAPI_AVLowLatencyMode);
+#ifdef STATIC_CODECAPI_AVEncCommonLowLatency
+static const GUID WPR_CAPI_CommonLowLatency = WPR_GUID(STATIC_CODECAPI_AVEncCommonLowLatency);
+#else
+static const GUID WPR_CAPI_CommonLowLatency = WPR_GUID(0x9d3ecd55, 0x89e8, 0x490a, 0x97, 0x0a, 0x0c, 0x95, 0x48, 0xd5, 0xa5, 0x6e);
+#endif
 static const GUID WPR_CAPI_ForceKeyFrame = WPR_GUID(STATIC_CODECAPI_AVEncVideoForceKeyFrame);
 static const GUID WPR_CAPI_MeanBitRate = WPR_GUID(STATIC_CODECAPI_AVEncCommonMeanBitRate);
 static const GUID WPR_CAPI_MaxBitRate = WPR_GUID(STATIC_CODECAPI_AVEncCommonMaxBitRate);
@@ -47,6 +52,21 @@ static const GUID WPR_CAPI_QualityVsSpeed = WPR_GUID(STATIC_CODECAPI_AVEncCommon
 static const GUID WPR_CAPI_CABAC = WPR_GUID(STATIC_CODECAPI_AVEncH264CABACEnable);
 static const GUID WPR_CAPI_BufferSize = WPR_GUID(STATIC_CODECAPI_AVEncCommonBufferSize);
 static const GUID WPR_CAPI_MaxNumRefFrame = WPR_GUID(STATIC_CODECAPI_AVEncVideoMaxNumRefFrame);
+#ifdef STATIC_CODECAPI_AVScenarioInfo
+static const GUID WPR_CAPI_ScenarioInfo = WPR_GUID(STATIC_CODECAPI_AVScenarioInfo);
+#else
+static const GUID WPR_CAPI_ScenarioInfo = WPR_GUID(0xb28a6e64, 0x3ff9, 0x446a, 0x8a, 0x4b, 0x0d, 0x7a, 0x53, 0x41, 0x32, 0x36);
+#endif
+#ifdef STATIC_CODECAPI_AVEncVideoMinQP
+static const GUID WPR_CAPI_MinQP = WPR_GUID(STATIC_CODECAPI_AVEncVideoMinQP);
+#else
+static const GUID WPR_CAPI_MinQP = WPR_GUID(0x0ee22c6a, 0xa37c, 0x4568, 0xb5, 0xf1, 0x9d, 0x4c, 0x2b, 0x3a, 0xb8, 0x86);
+#endif
+#ifdef STATIC_CODECAPI_AVEncVideoMaxQP
+static const GUID WPR_CAPI_MaxQP = WPR_GUID(STATIC_CODECAPI_AVEncVideoMaxQP);
+#else
+static const GUID WPR_CAPI_MaxQP = WPR_GUID(0x3daf6f66, 0xa6a7, 0x45e0, 0xa8, 0xe5, 0xf2, 0x74, 0x3f, 0x46, 0xa3, 0xa2);
+#endif
 
 #define RING 4  // NV12 textures cycling through the hardware encoder (bounded low-latency depth)
 #define MAXQ 32 // in-flight frame metadata
@@ -104,6 +124,7 @@ typedef struct {
 	// D3D
 	IDXGIAdapter1 *adapter;
 	LUID luid;
+	UINT vendor_id;
 	ID3D11Device *dev;
 	ID3D11DeviceContext *ctx;
 	D3D_FEATURE_LEVEL fl;
@@ -143,6 +164,7 @@ typedef struct {
 
 	// encoder
 	int enc_w, enc_h;
+	wpr_nvenc *nvenc; // Direct NVENC D3D11 backend (NVIDIA x64 primary path)
 	IMFActivate *act;
 	IMFTransform *mft;
 	ICodecAPI *api;
@@ -150,6 +172,10 @@ typedef struct {
 	IMFDXGIDeviceManager *mgr;
 	UINT mgr_token;
 	int async, hw_input, provides, vbr;
+	int can_min_qp, can_max_qp;
+	int min_qp, max_qp;
+	int vbv_kbps;
+	int refine_active;
 	DWORD in_id, out_id;
 	IMFSample *out_sample;
 	DWORD out_cap;
@@ -321,11 +347,13 @@ static int is_aud(const video *v, int t) { return v->hevc ? t == 35 : t == 9; }
 static int is_irap(const video *v, int t) { return v->hevc ? (t >= 16 && t <= 21) : t == 5; }
 
 static void ps_store(video *v, const uint8_t *p, int cnt) {
-	size_t o = 0;
+	size_t total = 0;
 	for (int i = 0; i < cnt; i++) {
 		if (!is_ps(v, v->nals[i].type)) continue;
-		if (o + 4 + v->nals[i].len > sizeof v->ps) return; // keep the old cache
+		if (v->nals[i].len > sizeof v->ps - 4 || total > sizeof v->ps - 4 - v->nals[i].len) return; // keep the old cache
+		total += 4 + v->nals[i].len;
 	}
+	size_t o = 0;
 	for (int i = 0; i < cnt; i++) {
 		if (!is_ps(v, v->nals[i].type)) continue;
 		static const uint8_t sc[4] = {0, 0, 0, 1};
@@ -384,6 +412,13 @@ static void ps_from_seqhdr(video *v, const uint8_t *b, size_t n) {
 }
 
 static void ps_fetch(video *v) {
+	if (v->nvenc) {
+		uint8_t buf[512];
+		size_t n = wpr_nvenc_get_seq_params(v->nvenc, buf, sizeof buf);
+		if (n) ps_from_seqhdr(v, buf, n);
+		return;
+	}
+	if (!v->mft) return;
 	IMFMediaType *t = NULL;
 	if (FAILED(IMFTransform_GetOutputCurrentType(v->mft, v->out_id, &t)) || !t) return;
 	UINT8 *blob = NULL;
@@ -418,24 +453,32 @@ static size_t assemble(video *v, const uint8_t *p, size_t n, int *key) {
 	}
 	int cnt = split_nals(v, p, n);
 	if (cnt <= 0) return 0;
-	int sps = 0, pps = 0, vps = 0, irap = 0;
+	int sps = 0, pps = 0, vps = 0, irap = 0, vcl = 0;
 	for (int i = 0; i < cnt; i++) {
 		int t = v->nals[i].type;
 		if (is_irap(v, t)) irap = 1;
 		if (v->hevc) {
+			vcl |= (t >= 0 && t <= 31);
 			vps |= t == 32;
 			sps |= t == 33;
 			pps |= t == 34;
 		} else {
+			vcl |= (t >= 1 && t <= 5);
 			sps |= t == 7;
 			pps |= t == 8;
 		}
 	}
 	*key = irap;
 	if (sps || vps) ps_store(v, p, cnt);
+	if (!vcl) return 0; // parameter-set / SEI-only sample: cache PS above, do not emit or pop frame metadata
 	int complete = v->hevc ? (vps && sps && pps) : (sps && pps);
 	int need_ps = *key && !complete;
-	if (need_ps && !v->ps_len) ps_fetch(v);
+	if (need_ps && !v->ps_len) {
+		ps_fetch(v);
+		// ps_fetch -> ps_from_seqhdr -> split_nals overwrites v->nals[]; rebuild for the frame payload.
+		cnt = split_nals(v, p, n);
+		if (cnt <= 0) return 0;
+	}
 	if (need_ps && !v->ps_len) WPR_DBG("video: keyframe without parameter sets and no sequence header available");
 	if (!reserve(&v->obuf, &v->ocap, n + (size_t)cnt + v->ps_len + 16)) return 0;
 	size_t o = 0;
@@ -484,16 +527,20 @@ static void deliver(video *v, IMFSample *s) {
 	LONGLONG ts = -1;
 	IMFSample_GetSampleTime(s, &ts);
 	IMFMediaBuffer *mb = NULL;
-	if (FAILED(IMFSample_ConvertToContiguousBuffer(s, &mb)) || !mb) return;
+	if (FAILED(IMFSample_ConvertToContiguousBuffer(s, &mb)) || !mb) {
+		frame_meta drop;
+		meta_pop(v, ts, &drop);
+		return;
+	}
 	BYTE *p = NULL;
 	DWORD len = 0;
 	if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &p, NULL, &len))) {
-		frame_meta m;
-		meta_pop(v, ts, &m);
 		int key = 0;
 		size_t n = (p && len) ? assemble(v, p, len, &key) : 0;
 		IMFMediaBuffer_Unlock(mb);
 		if (n) {
+			frame_meta m;
+			meta_pop(v, ts, &m);
 			if (key) {
 				InterlockedExchange(&v->key_wait_frames, 0);
 			} else if (InterlockedCompareExchange(&v->key_wait_frames, 0, 0) > 0) {
@@ -506,8 +553,12 @@ static void deliver(video *v, IMFSample *s) {
 			}
 			int64_t now = wpr_now_us();
 			int64_t enc = now - m.submit_us;
+			if (enc < 0) enc = 0;
 			emit(v, n, key, m.cap_us, (int32_t)(enc > 0x7fffffff ? 0x7fffffff : enc));
 		}
+	} else {
+		frame_meta drop;
+		meta_pop(v, ts, &drop);
 	}
 	IMFMediaBuffer_Release(mb);
 }
@@ -582,6 +633,10 @@ static DWORD WINAPI event_thread(LPVOID p) {
 // ---------------------------------------------------------------------------
 // encoder setup
 
+static int capi_supported(video *v, const GUID *g) {
+	return v->api && ICodecAPI_IsSupported(v->api, g) == S_OK;
+}
+
 static HRESULT capi_u32(video *v, const GUID *g, UINT32 val) {
 	if (!v->api) return E_NOINTERFACE;
 	VARIANT var;
@@ -602,16 +657,102 @@ static HRESULT capi_bool(video *v, const GUID *g, BOOL b) {
 	return hr;
 }
 
+static UINT32 kbps_to_bps(int kbps) {
+	int64_t bps = (int64_t)kbps * 1000;
+	if (bps < 100000) bps = 100000;
+	if (bps > 250000000) bps = 250000000;
+	return (UINT32)bps;
+}
+
+// H.264/HEVC CODECAPI_AVEncCommonBufferSize is in bytes (HRD CPB size).
+// Bound scene-cut bursts to 100 ms of budget, with at least two frames
+// of space at low cadence. The environment override still takes precedence.
+static UINT32 vbv_buffer_bytes(int kbps, int fps) {
+	int64_t bytes_per_sec = (int64_t)kbps_to_bps(kbps) / 8;
+	int f = fps > 0 ? fps : 60;
+	int ms = env_int("WPR_VBV_MS", 0);
+	int64_t by_ms = bytes_per_sec * (ms > 0 ? ms : 100) / 1000;
+	int64_t by_frames = bytes_per_sec * 2 / f;
+	int64_t vbv = ms > 0 ? by_ms : (by_ms > by_frames ? by_ms : by_frames);
+	if (vbv < 65536) vbv = 65536;
+	if (vbv > 32 * 1024 * 1024) vbv = 32 * 1024 * 1024;
+	return (UINT32)vbv;
+}
+
+static HRESULT capi_apply_rate(video *v, int kbps, int force_vbv) {
+	UINT32 bps = kbps_to_bps(kbps);
+	HRESULT br = capi_u32(v, &WPR_CAPI_MeanBitRate, bps);
+	// Avoid mutating HRD VBV BufferSize on small ABR ticks (triggers NvEncReconfigureEncoder stalls).
+	if (force_vbv || v->vbv_kbps <= 0 || kbps >= v->vbv_kbps * 2 || kbps * 2 <= v->vbv_kbps) {
+		capi_u32(v, &WPR_CAPI_BufferSize, vbv_buffer_bytes(kbps, v->fps));
+		v->vbv_kbps = kbps;
+	}
+	if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, bps / 2 * 3);
+	return br;
+}
+
+static void capi_apply_qp(video *v, int min_qp, int max_qp, int probe) {
+	if (min_qp >= 0 && min_qp <= 51 && (probe || v->can_min_qp)) {
+		HRESULT hr = capi_u32(v, &WPR_CAPI_MinQP, (UINT32)min_qp);
+		if (probe && SUCCEEDED(hr)) v->can_min_qp = 1;
+	}
+	if (max_qp >= min_qp && max_qp <= 51 && (probe || v->can_max_qp)) {
+		HRESULT hr = capi_u32(v, &WPR_CAPI_MaxQP, (UINT32)max_qp);
+		if (probe && SUCCEEDED(hr)) v->can_max_qp = 1;
+	}
+}
+
+static void capi_set_refine(video *v, int on) {
+	if (v->nvenc) {
+		// On Direct NVENC, never spam nvEncReconfigureEncoder at >= 8 Mbps; below that,
+		// only apply a mild rate bump on state transitions when settling on static text.
+		if (on) {
+			if (v->refine_active || v->kbps >= 8000) return;
+			int boost = v->kbps / 4;
+			if (boost > 4000) boost = 4000;
+			if (wpr_nvenc_set_bitrate(v->nvenc, v->kbps + boost, v->fps)) v->refine_active = 1;
+		} else {
+			if (!v->refine_active) return;
+			wpr_nvenc_set_bitrate(v->nvenc, v->kbps, v->fps);
+			v->refine_active = 0;
+		}
+		return;
+	}
+	if (!v->api) return;
+	if (on) {
+		if (v->refine_active || v->kbps >= 8000) return;
+		// Screen settled at lower bitrate: grant lightweight MeanBitRate-only headroom
+		// without mutating VBV BufferSize or QP bounds (avoids NvEncReconfigureEncoder stalls).
+		int boost = v->kbps / 4;
+		if (boost > 4000) boost = 4000;
+		capi_apply_rate(v, v->kbps + boost, 0);
+		v->refine_active = 1;
+	} else {
+		if (!v->refine_active) return;
+		capi_apply_rate(v, v->kbps, 0);
+		v->refine_active = 0;
+	}
+}
+
 static void capi_configure(video *v, int post) {
 	if (!v->api) return;
-	UINT32 bps = (UINT32)v->kbps * 1000;
 	if (!post) {
+		v->min_qp = env_int("WPR_MIN_QP", 12);
+		if (v->min_qp < 0) v->min_qp = 0;
+		if (v->min_qp > 51) v->min_qp = 51;
+		v->max_qp = env_int("WPR_MAX_QP", 36);
+		if (v->max_qp < v->min_qp) v->max_qp = v->min_qp;
+		if (v->max_qp > 51) v->max_qp = 51;
 		HRESULT hr = capi_u32(v, &WPR_CAPI_RateControlMode, eAVEncCommonRateControlMode_CBR);
 		if (FAILED(hr)) {
 			v->vbr = 1;
 			if (FAILED(capi_u32(v, &WPR_CAPI_RateControlMode, eAVEncCommonRateControlMode_LowDelayVBR)))
 				capi_u32(v, &WPR_CAPI_RateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
 		}
+		// Skip AVScenarioInfo on NVIDIA by default (can enable higher-latency profiles on NVENC MFT);
+		// keep gated behind ICodecAPI::IsSupported on Intel/AMD or when overridden via WPR_SCENARIO.
+		int scen = env_int("WPR_SCENARIO", v->vendor_id == 0x10DE ? 0 : 1);
+		if (scen > 0 && capi_supported(v, &WPR_CAPI_ScenarioInfo)) capi_u32(v, &WPR_CAPI_ScenarioInfo, (UINT32)scen);
 		capi_u32(v, &WPR_CAPI_BFrames, 0);
 		capi_u32(v, &WPR_CAPI_MaxNumRefFrame, 1);
 		if (v->cfg.gop > 0) {
@@ -619,15 +760,23 @@ static void capi_configure(video *v, int post) {
 		} else if (FAILED(capi_u32(v, &WPR_CAPI_GOPSize, 0x7fffffff)) && FAILED(capi_u32(v, &WPR_CAPI_GOPSize, 0xffff))) {
 			capi_u32(v, &WPR_CAPI_GOPSize, (UINT32)v->fps * 3600);
 		}
-		int qvs = env_int("WPR_QVS", 33); // 0 = fastest .. 100 = best quality
+		int qvs = env_int("WPR_QVS", 25); // 0 = fastest .. 100 = best quality; <=33 avoids lookahead buffering on NVENC MFT
 		if (qvs >= 0 && qvs <= 100) capi_u32(v, &WPR_CAPI_QualityVsSpeed, (UINT32)qvs);
 		if (!v->hevc) capi_bool(v, &WPR_CAPI_CABAC, TRUE);
+		capi_apply_qp(v, v->min_qp, v->max_qp, 1);
+	} else {
+		// Re-assert zero B-frames & 1 ref frame after SetOutputType (High profile can reset defaults).
+		capi_u32(v, &WPR_CAPI_BFrames, 0);
+		capi_u32(v, &WPR_CAPI_MaxNumRefFrame, 1);
 	}
 	HRESULT ll = capi_bool(v, &WPR_CAPI_LowLatency, TRUE);
-	HRESULT br = capi_u32(v, &WPR_CAPI_MeanBitRate, bps);
-	capi_u32(v, &WPR_CAPI_BufferSize, bps / 4 > 65536 ? bps / 4 : 65536);
-	if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, bps / 2 * 3);
-	if (post) WPR_DBG("video: codecapi lowlatency=0x%08lx bitrate=0x%08lx vbr=%d", (unsigned long)ll, (unsigned long)br, v->vbr);
+	HRESULT cll = capi_bool(v, &WPR_CAPI_CommonLowLatency, TRUE);
+	HRESULT br = capi_apply_rate(v, v->kbps, 1);
+	if (post) {
+		capi_apply_qp(v, v->min_qp, v->max_qp, 1);
+		WPR_DBG("video: codecapi ll=0x%08lx cll=0x%08lx bitrate=0x%08lx vbr=%d qp=[%d..%d](%d/%d) vendor=0x%04x", (unsigned long)ll,
+		        (unsigned long)cll, (unsigned long)br, v->vbr, v->min_qp, v->max_qp, v->can_min_qp, v->can_max_qp, v->vendor_id);
+	}
 }
 
 static void set_color_attrs(IMFMediaType *t) {
@@ -635,6 +784,7 @@ static void set_color_attrs(IMFMediaType *t) {
 	IMFMediaType_SetUINT32(t, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
 	IMFMediaType_SetUINT32(t, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
 	IMFMediaType_SetUINT32(t, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+	IMFMediaType_SetUINT32(t, &MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2);
 }
 
 static void set_video_basics(video *v, IMFMediaType *t) {
@@ -656,7 +806,7 @@ static int set_output_type(video *v) {
 			if (FAILED(MFCreateMediaType(&t))) return 0;
 			IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
 			IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, v->hevc ? &MFVideoFormat_HEVC : &MFVideoFormat_H264);
-			IMFMediaType_SetUINT32(t, &MF_MT_AVG_BITRATE, (UINT32)v->kbps * 1000);
+			IMFMediaType_SetUINT32(t, &MF_MT_AVG_BITRATE, kbps_to_bps(v->kbps));
 			set_video_basics(v, t);
 			IMFMediaType_SetUINT32(t, &MF_MT_MPEG2_PROFILE, prof[i]);
 			if (round == 0) {
@@ -696,9 +846,17 @@ static int set_input_type(video *v) {
 		GUID sub;
 		if (SUCCEEDED(IMFMediaType_GetGUID(a, &MF_MT_SUBTYPE, &sub)) && IsEqualGUID(&sub, &MFVideoFormat_NV12)) {
 			set_video_basics(v, a);
+			set_color_attrs(a);
 			hr = IMFTransform_SetInputType(v->mft, v->in_id, a, 0);
 			IMFMediaType_Release(a);
-			return SUCCEEDED(hr);
+			if (SUCCEEDED(hr)) return 1;
+			if (SUCCEEDED(IMFTransform_GetInputAvailableType(v->mft, v->in_id, i, &a)) && a) {
+				set_video_basics(v, a);
+				hr = IMFTransform_SetInputType(v->mft, v->in_id, a, 0);
+				IMFMediaType_Release(a);
+				return SUCCEEDED(hr);
+			}
+			return 0;
 		}
 		IMFMediaType_Release(a);
 	}
@@ -706,6 +864,10 @@ static int set_input_type(video *v) {
 }
 
 static void enc_free(video *v) {
+	if (v->nvenc) {
+		wpr_nvenc_free(v->nvenc);
+		v->nvenc = NULL;
+	}
 	if (v->mft) {
 		IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
 		IMFTransform_ProcessMessage(v->mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -720,10 +882,12 @@ static void enc_free(video *v) {
 			IMFShutdown_Shutdown(sd);
 			shut = 1;
 		}
-		if (WaitForSingleObject(v->ev_thread, 3000) == WAIT_TIMEOUT && sd && !shut) {
+		// Some vendor MFTs (notably NVIDIA HEVC MFT) ignore client-queued MEUnknown on GetEvent;
+		// cap the grace wait to 150 ms before calling IMFShutdown::Shutdown so teardown stays crisp.
+		if (WaitForSingleObject(v->ev_thread, 150) == WAIT_TIMEOUT && sd && !shut) {
 			IMFShutdown_Shutdown(sd);
 			shut = 1;
-			WaitForSingleObject(v->ev_thread, 3000);
+			WaitForSingleObject(v->ev_thread, 2000);
 		}
 		CloseHandle(v->ev_thread);
 		v->ev_thread = NULL;
@@ -742,6 +906,7 @@ static void enc_free(video *v) {
 		v->act = NULL;
 	}
 	v->async = v->provides = v->vbr = 0;
+	v->can_min_qp = v->can_max_qp = v->vbv_kbps = v->refine_active = 0;
 	v->need_input = 0;
 	v->ev_stop = 0;
 	v->ps_len = 0;
@@ -891,6 +1056,33 @@ static int enc_try(video *v, int hw) {
 	for (UINT32 i = 0; i < n; i++) IMFActivate_Release(acts[i]);
 	CoTaskMemFree(acts);
 	return ok;
+}
+
+static int nvenc_try(video *v) {
+	wpr_nvenc_cfg nc;
+	ZeroMemory(&nc, sizeof nc);
+	nc.hevc = v->hevc;
+	nc.width = v->enc_w;
+	nc.height = v->enc_h;
+	nc.fps = v->fps;
+	nc.kbps = v->kbps;
+	nc.gop = v->cfg.gop;
+	nc.preset = 1;
+	char nerr[256] = {0};
+	wpr_nvenc *e = wpr_nvenc_new(v->dev, &nc, nerr, sizeof nerr);
+	if (!e) {
+		wpr_log("video: nvenc-d3d11 init failed (%s), falling back to Media Foundation", nerr[0] ? nerr : "unknown error");
+		return 0;
+	}
+	v->nvenc = e;
+	v->hw_input = 1;
+	v->async = 0;
+	uint32_t maj = 0, min = 0;
+	int preset = 1;
+	wpr_nvenc_info(e, &maj, &min, &preset);
+	wpr_log("video: encoder=nvenc-d3d11 %s P%d %dx%d@%d %dkbps api=%u.%u", v->hevc ? "hevc" : "h264", preset, v->enc_w, v->enc_h, v->fps,
+	        v->kbps, maj, min);
+	return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,8 +1413,16 @@ static HRESULT make_vpe(video *v, int iw, int ih, DXGI_FORMAT ifmt, ID3D11VideoP
 	cd.OutputFrameRate = cd.InputFrameRate;
 	cd.OutputWidth = (UINT)v->enc_w;
 	cd.OutputHeight = (UINT)v->enc_h;
-	cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+	cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
 	HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &cd, out);
+	if (FAILED(hr)) {
+		cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+		hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &cd, out);
+	}
+	if (FAILED(hr)) {
+		cd.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+		hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &cd, out);
+	}
 	if (FAILED(hr)) return hr;
 	UINT f = 0;
 	if (FAILED(ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(*out, ifmt, &f)) || !(f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) hr = E_NOTIMPL;
@@ -1245,7 +1445,7 @@ static int vp_ensure(video *v) {
 		vp_free(v);
 		return 0;
 	}
-	v->nring = v->hw_input ? RING : 1;
+	v->nring = (v->hw_input && !v->nvenc) ? RING : 1;
 	for (int i = 0; i < v->nring; i++) {
 		if (!v->nv12[i]) {
 			D3D11_TEXTURE2D_DESC td;
@@ -1257,7 +1457,7 @@ static int vp_ensure(video *v) {
 			td.Format = DXGI_FORMAT_NV12;
 			td.SampleDesc.Count = 1;
 			td.Usage = D3D11_USAGE_DEFAULT;
-			td.BindFlags = D3D11_BIND_RENDER_TARGET | (v->hw_input ? D3D11_BIND_VIDEO_ENCODER : 0);
+			td.BindFlags = D3D11_BIND_RENDER_TARGET | ((v->hw_input && !v->nvenc) ? D3D11_BIND_VIDEO_ENCODER : 0);
 			hr = ID3D11Device_CreateTexture2D(v->dev, &td, NULL, &v->nv12[i]);
 			if (FAILED(hr) && (td.BindFlags & D3D11_BIND_VIDEO_ENCODER)) {
 				td.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -1277,6 +1477,7 @@ static int vp_ensure(video *v) {
 			D3D11_TEXTURE2D_DESC td;
 			ID3D11Texture2D_GetDesc(v->nv12[i], &td);
 			if (td.BindFlags & D3D11_BIND_VIDEO_ENCODER) { // some drivers reject VP output on encoder-bound textures
+				if (v->nvenc) wpr_nvenc_unregister(v->nvenc, v->nv12[i]);
 				SAFE_RELEASE(v->nv12[i], ID3D11Texture2D);
 				td.BindFlags = D3D11_BIND_RENDER_TARGET;
 				if (SUCCEEDED(ID3D11Device_CreateTexture2D(v->dev, &td, NULL, &v->nv12[i])))
@@ -1554,18 +1755,60 @@ static HRESULT make_tex_sample(ID3D11Texture2D *tex, IMFSample **out) {
 // encode one frame from v->desk
 
 static int can_submit(video *v) {
-	if (!v->mft || !v->have_desk) return 0;
-	if (v->async && v->need_input <= 0) return 0;
-	// Cap in-flight frames to 2 (1 encoding + 1 queued) to avoid multi-frame GPU latency buildup.
-	if (v->hw_input && meta_inflight(v) >= 2) return 0;
+	if ((!v->nvenc && !v->mft) || !v->have_desk) return 0;
+	if (!v->nvenc) {
+		int inflight = meta_inflight(v);
+		if (v->async && InterlockedCompareExchange(&v->need_input, 0, 0) <= 0) return 0;
+		// Keep at least one free NV12 ring texture while avoiding 1000 ms stalls if an MFT pipelines 2 frames.
+		if (v->hw_input && inflight >= RING - 1) return 0;
+	}
 	AcquireSRWLockShared(&v->cb_lock);
-    int ready=!v->dead && !v->stop && wprVideoReady(v->handle);
-    ReleaseSRWLockShared(&v->cb_lock);
-    return ready;
+	int ready = !v->dead && !v->stop && wprVideoReady(v->handle);
+	ReleaseSRWLockShared(&v->cb_lock);
+	return ready;
+}
+
+static int encode_frame_nvenc(video *v, int64_t cap_us) {
+	ID3D11Texture2D *src = composite(v);
+	if (!vp_ensure(v)) return -1;
+	if (!vp_blt(v, src, 0)) return -1;
+	// Submit D3D11 VP commands immediately so NVENC never waits on command-buffer batching.
+	ID3D11DeviceContext_Flush(v->ctx);
+
+	int64_t ts = cap_us * 10;
+	if (ts <= v->last_ts) ts = v->last_ts + 1;
+	v->last_ts = ts;
+
+	int key = InterlockedExchange(&v->want_key, 0) != 0;
+	int64_t submit_us = wpr_now_us();
+	const uint8_t *bs = NULL;
+	size_t bs_len = 0;
+	int out_idr = 0, fatal = 0;
+	int r = wpr_nvenc_encode_lock(v->nvenc, v->nv12[0], (uint64_t)ts, (uint64_t)v->frame_dur, key, &bs, &bs_len, &out_idr, &fatal);
+	if (r == 0) {
+		if (key) InterlockedExchange(&v->want_key, 1);
+		return 0;
+	}
+	if (r < 0) {
+		if (key) InterlockedExchange(&v->want_key, 1);
+		if (fatal) v->lost = 1;
+		return -1;
+	}
+	int asm_key = 0;
+	size_t n = (bs && bs_len) ? assemble(v, bs, bs_len, &asm_key) : 0;
+	wpr_nvenc_unlock(v->nvenc);
+	(void)out_idr;
+	if (n) {
+		int64_t enc = wpr_now_us() - submit_us;
+		if (enc < 0) enc = 0;
+		emit(v, n, asm_key, cap_us, (int32_t)(enc > 0x7fffffff ? 0x7fffffff : enc));
+	}
+	return 1;
 }
 
 // 1 = submitted, 0 = encoder busy (retry), -1 = failed (frame dropped)
 static int encode_frame(video *v, int64_t cap_us) {
+	if (v->nvenc) return encode_frame_nvenc(v, cap_us);
 	ID3D11Texture2D *src = composite(v);
 	IMFSample *s = NULL;
 	HRESULT hr;
@@ -1573,6 +1816,8 @@ static int encode_frame(video *v, int64_t cap_us) {
 		if (!vp_ensure(v)) return -1;
 		int i = v->ring_i;
 		if (!vp_blt(v, src, i)) return -1;
+		// Flush D3D11 immediate context so NV12 writes reach NVENC/QSV/AMF immediately (critical on 1 fps idle frames).
+		ID3D11DeviceContext_Flush(v->ctx);
 		v->ring_i = (v->ring_i + 1) % v->nring;
 		hr = make_tex_sample(v->nv12[i], &s);
 	} else {
@@ -1610,6 +1855,7 @@ static int encode_frame(video *v, int64_t cap_us) {
 			if (!v->async) process_output(v);
 			return 0;
 		}
+		if (v->async) InterlockedIncrement(&v->need_input);
 		WPR_DBG("video: ProcessInput failed 0x%08lx", (unsigned long)hr);
 		return -1;
 	}
@@ -1921,6 +2167,7 @@ static int video_setup(video *v, char *err, int errlen) {
 	ZeroMemory(&ad1, sizeof ad1);
 	IDXGIAdapter1_GetDesc1(v->adapter, &ad1);
 	v->luid = ad1.AdapterLuid;
+	v->vendor_id = ad1.VendorId;
 	if (wpr_debug) {
 		char an[128];
 		wpr_utf16_to_utf8(ad1.Description, an, sizeof an);
@@ -1947,13 +2194,21 @@ static int video_setup(video *v, char *err, int errlen) {
 	if (!v->has_vp) WPR_DBG("video: no D3D11 video processor, CPU conversion path");
 
 	int force_sw = env_int("WPR_FORCE_SW", 0);
+	int no_nvenc = env_int("WPR_NO_NVENC", 0);
 	int ok = 0;
-	if (v->has_vp && !force_sw) ok = enc_try(v, 1);
+	if (v->vendor_id == 0x10DE && v->has_vp && !force_sw && !no_nvenc) ok = nvenc_try(v);
+	if (!ok && v->has_vp && !force_sw) {
+		ok = enc_try(v, 1);
+		if (ok) wpr_log("video: encoder=mf-hw %s %dx%d@%d %dkbps", v->hevc ? "hevc" : "h264", v->enc_w, v->enc_h, v->fps, v->kbps);
+	}
 	if (!ok && v->hevc) {
 		wpr_set_err(err, errlen, "no usable hardware HEVC encoder on this GPU");
 		return 0;
 	}
-	if (!ok) ok = enc_try(v, 0);
+	if (!ok) {
+		ok = enc_try(v, 0);
+		if (ok) wpr_log("video: encoder=mf-sw %s %dx%d@%d %dkbps", v->hevc ? "hevc" : "h264", v->enc_w, v->enc_h, v->fps, v->kbps);
+	}
 	if (!ok) {
 		wpr_set_err(err, errlen, "no usable H.264 encoder (Media Foundation)");
 		return 0;
@@ -1964,26 +2219,47 @@ static int video_setup(video *v, char *err, int errlen) {
 // ---------------------------------------------------------------------------
 // capture thread
 
+static void pacing_params(int fps, int64_t *interval, int64_t *min_gap, int64_t *slop) {
+	int64_t iv = 1000000 / (fps > 0 ? fps : 60);
+	int64_t sl = iv * 15 / 100;
+	// Ensure >= 1.5 ms slop (capped at 25% of interval) so 1 ms WaitForSingleObject granularity
+	// inside AcquireNextFrame never oversleeps past next_due at 120-144 fps.
+	if (sl < 1500) sl = 1500;
+	if (sl > iv / 4) sl = iv / 4;
+	*interval = iv;
+	*slop = sl;
+	*min_gap = iv - sl;
+}
+
 static void video_loop(video *v) {
-	int64_t interval = 1000000 / v->fps;
-	int64_t min_gap = interval * 92 / 100;
-	int64_t last_enc = 0, dirty_cap = 0, next_retry = 0;
-	int dirty = 0, fails = 0;
+	int64_t interval, min_gap, slop;
+	pacing_params(v->fps, &interval, &min_gap, &slop);
+	int64_t next_due = 0, dirty_cap = 0, next_retry = 0;
+	int dirty = 0, is_refresh = 0, fails = 0;
 	while (!v->stop) {
 		LONG nfps = InterlockedExchange(&v->new_fps, 0);
 		if (nfps > 0 && nfps != v->fps) {
 			v->fps = (int)nfps;
 			v->frame_dur = 10000000 / v->fps;
-			interval = 1000000 / v->fps;
-			min_gap = interval * 92 / 100;
-			WPR_DBG("video: fps -> %d (seamless)", v->fps);
+			pacing_params(v->fps, &interval, &min_gap, &slop);
+			next_due = 0;
+			if (v->nvenc) {
+				int rok = wpr_nvenc_set_fps(v->nvenc, v->fps, v->kbps);
+				WPR_DBG("video: fps -> %d (nvenc reconf=%d)", v->fps, rok);
+			} else {
+				WPR_DBG("video: fps -> %d (seamless pacing)", v->fps);
+			}
 		}
 		if (v->force_failed && !v->lost) {
 			int hw = v->hw_input;
+			int try_nv = v->nvenc != NULL;
 			WPR_DBG("video: restarting encoder for a keyframe");
 			enc_free(v);
 			v->force_failed = 0;
-			if (!enc_try(v, hw)) v->lost = 1;
+			int rok = 0;
+			if (try_nv) rok = nvenc_try(v);
+			if (!rok) rok = enc_try(v, hw);
+			if (!rok) v->lost = 1;
 			continue;
 		}
 		if (v->lost || fails > 30) {
@@ -1991,7 +2267,8 @@ static void video_loop(video *v) {
 			pipeline_free(v);
 			v->lost = v->force_failed = 0;
 			fails = 0;
-			dirty = 0;
+			dirty = is_refresh = 0;
+			next_due = 0;
 			char e[256];
 			while (!v->stop && !video_setup(v, e, sizeof e)) {
 				WPR_DBG("video: rebuild failed: %s", e);
@@ -2005,11 +2282,14 @@ static void video_loop(video *v) {
 		LONG kb = InterlockedExchange(&v->new_kbps, 0);
 		if (kb > 0 && kb != v->kbps) {
 			v->kbps = kb;
-			UINT32 bps = (UINT32)kb * 1000;
-			HRESULT hr = capi_u32(v, &WPR_CAPI_MeanBitRate, bps);
-			capi_u32(v, &WPR_CAPI_BufferSize, bps / 4 > 65536 ? bps / 4 : 65536);
-			if (v->vbr) capi_u32(v, &WPR_CAPI_MaxBitRate, bps / 2 * 3);
-			WPR_DBG("video: bitrate -> %ld kbps (0x%08lx)", kb, (unsigned long)hr);
+			v->refine_active = 0;
+			if (v->nvenc) {
+				int rok = wpr_nvenc_set_bitrate(v->nvenc, v->kbps, v->fps);
+				WPR_DBG("video: nvenc bitrate -> %ld kbps (ok=%d)", kb, rok);
+			} else {
+				HRESULT hr = capi_apply_rate(v, v->kbps, 0);
+				WPR_DBG("video: bitrate -> %ld kbps (0x%08lx)", kb, (unsigned long)hr);
+			}
 		}
 		int64_t now = wpr_now_us();
 		if (!v->dupl) {
@@ -2023,39 +2303,62 @@ static void video_loop(video *v) {
 			if (!v->dupl) {
 				// Desktop unavailable (secure desktop, mode change): still honour keyframe requests.
 				if (v->want_key && v->have_desk && can_submit(v) && now - v->key_req_us >= 8000) {
+					capi_set_refine(v, 0);
 					encode_frame(v, now);
-					last_enc = now;
+					next_due = now + interval;
 				}
 				Sleep(5);
 				continue;
 			}
 		}
-		if (InterlockedExchange(&v->want_refresh,0) && !dirty && v->have_desk) {
-            dirty=1; dirty_cap=now;
-        }
-        if (dirty && can_submit(v) && now - last_enc >= min_gap) {
+		if (InterlockedExchange(&v->want_refresh, 0) && !dirty && v->have_desk) {
+			dirty = 1;
+			is_refresh = 1;
+			dirty_cap = now;
+		}
+		if (dirty && can_submit(v) && (next_due == 0 || now >= next_due - slop)) {
+			int use_refine = is_refresh && !InterlockedCompareExchange(&v->want_key, 0, 0);
+			capi_set_refine(v, use_refine);
 			int r = encode_frame(v, dirty_cap);
 			// 0 = encoder busy: keep the frame; an async MFT says when it accepts input again.
-			if (r != 0) dirty = 0;
-			if (r != 0 || !v->async) last_enc = now;
+			if (r != 0) {
+				dirty = 0;
+				is_refresh = 0;
+				// Anchor pacing to the capture timestamp / ideal frame grid so GPU/encode time never drifts cadence.
+				int64_t anchor = (dirty_cap > 0 && dirty_cap <= now && now - dirty_cap < interval) ? dirty_cap : now;
+				if (next_due == 0 || now - next_due > interval) {
+					next_due = anchor + interval;
+				} else {
+					next_due += interval;
+					if (next_due < anchor + min_gap) next_due = anchor + interval;
+				}
+			} else if (v->nvenc) {
+				next_due = now + slop + 1000;
+			} else if (!v->async) {
+				next_due = now + min_gap;
+			}
 			fails = r < 0 ? fails + 1 : 0;
 			continue;
 		}
 		if (!dirty && v->want_key && v->have_desk && now - v->key_req_us >= 8000) {
 			dirty = 1; // static screen: re-encode the last frame as a keyframe promptly (8 ms)
+			is_refresh = 0;
 			dirty_cap = now;
 			continue;
 		}
-		int64_t t = 16000;
+		int64_t t = interval < 16000 ? interval : 16000;
+		if (t < 4000) t = 4000;
 		if (dirty) {
-			t = can_submit(v) ? last_enc + min_gap - now : 1000;
+			t = can_submit(v) ? (next_due ? (next_due - slop) - now : 0) : 1000;
 		} else if (v->want_key && v->have_desk) {
 			int64_t k = v->key_req_us + 8000 - now;
 			if (k < t) t = k;
 		}
 		if (t < 0) t = 0;
-		UINT ms = (UINT)((t + 999) / 1000);
-		if (v->held) { // released right before the next acquire (lets DWM batch updates)
+		// Floor (do not round up) so AcquireNextFrame never oversleeps past next_due at 60-144 fps.
+		UINT ms = (UINT)(t / 1000);
+		if (t > 0 && ms == 0) ms = 1;
+		if (v->held) {
 			IDXGIOutputDuplication_ReleaseFrame(v->dupl);
 			v->held = 0;
 		}
@@ -2113,9 +2416,26 @@ static void video_loop(video *v) {
 			}
 		}
 		if (res) IDXGIResource_Release(res);
+		// Release duplication surface immediately after CopyResource + pointer shape extraction so
+		// DWM can prepare the next desktop frame in parallel while NVENC encodes the current one.
+		if (v->held && v->dupl) {
+			HRESULT rhr = IDXGIOutputDuplication_ReleaseFrame(v->dupl);
+			v->held = 0;
+			if (FAILED(rhr) && rhr != DXGI_ERROR_INVALID_CALL) {
+				WPR_DBG("video: ReleaseFrame 0x%08lx", (unsigned long)rhr);
+				dupl_release(v);
+				if (dxgi_fatal(rhr)) {
+					v->lost = 1;
+				} else {
+					wpr_attach_input_desktop();
+					next_retry = 0;
+				}
+			}
+		}
 		if (changed) {
-            InterlockedIncrement64(&v->changes);
+			InterlockedIncrement64(&v->changes);
 			dirty = 1;
+			is_refresh = 0;
 			dirty_cap = cap;
 		}
 	}
@@ -2225,6 +2545,8 @@ int wpr_codec_supported(int codec) {
 	const GUID *sub = codec == WPR_CODEC_HEVC ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
 	// For HEVC, verify a D3D11-aware hardware MFT actually activates (avoids false positives on Store/broken MFTs).
 	int r = probe_mft(sub, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, codec == WPR_CODEC_HEVC);
+	// Direct NVENC D3D11 works even when Windows HEVC MFT extensions are absent.
+	if (!r && !env_int("WPR_FORCE_SW", 0) && !env_int("WPR_NO_NVENC", 0)) r = wpr_nvenc_codec_supported(codec == WPR_CODEC_HEVC);
 	// H.264 always works: Microsoft's software encoder ships with Windows (except N editions without the Media Feature Pack).
 	if (!r && codec == WPR_CODEC_H264) r = probe_mft(sub, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, 0);
 	wpr_com_leave(com);

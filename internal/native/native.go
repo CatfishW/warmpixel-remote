@@ -1,4 +1,4 @@
-//go:build darwin || windows || linux
+//go:build darwin || windows || (linux && !android)
 
 // Package native wraps the per-platform capture/encode/input layer (native.h).
 package native
@@ -11,10 +11,31 @@ import "C"
 
 import (
 	"errors"
-	"runtime/cgo"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
+
+var (
+	handleSeq atomic.Uintptr
+
+	videoRegMu sync.RWMutex
+	videoReg   = map[uintptr]*Video{}
+
+	audioRegMu sync.RWMutex
+	audioReg   = map[uintptr]*Audio{}
+
+	cursorRegMu sync.RWMutex
+	cursorReg   = map[uintptr]*Cursor{}
+)
+
+func nextCallbackHandle() uintptr {
+	for {
+		if id := handleSeq.Add(1); id != 0 {
+			return id
+		}
+	}
+}
 
 type Display struct {
 	ID      uint32 `json:"id"`
@@ -88,7 +109,7 @@ type VideoSink func(data []byte, key bool, captureUs int64, encUs int32)
 type Video struct {
 	admit  func() bool
 	h      C.int64_t
-	handle cgo.Handle
+	handle uintptr
 	sink   VideoSink
 	// OnStop is called (from a native thread) when the OS ends the capture stream.
 	onStop        func(reason string)
@@ -98,8 +119,10 @@ type Video struct {
 }
 
 func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
-	v := &Video{sink: sink, admit: cfg.CanEncode}
-	v.handle = cgo.NewHandle(v)
+	v := &Video{sink: sink, admit: cfg.CanEncode, handle: nextCallbackHandle()}
+	videoRegMu.Lock()
+	videoReg[v.handle] = v
+	videoRegMu.Unlock()
 	c := C.wpr_video_cfg{
 		display_id: C.uint32_t(cfg.DisplayID), width: C.int32_t(cfg.Width), height: C.int32_t(cfg.Height),
 		fps: C.int32_t(cfg.FPS), bitrate_kbps: C.int32_t(cfg.BitrateKbps), codec: C.int32_t(cfg.Codec),
@@ -111,7 +134,9 @@ func StartVideo(cfg VideoConfig, sink VideoSink) (*Video, error) {
 	var errBuf [256]C.char
 	h := C.wpr_video_start(&c, C.uintptr_t(v.handle), &errBuf[0], 256)
 	if h == 0 {
-		v.handle.Delete()
+		videoRegMu.Lock()
+		delete(videoReg, v.handle)
+		videoRegMu.Unlock()
 		return nil, errors.New(C.GoString(&errBuf[0]))
 	}
 	v.h = h
@@ -173,15 +198,26 @@ func (v *Video) Stop() {
 		return
 	}
 	v.done = true
+	h := v.h
+	id := v.handle
 	v.mu.Unlock()
-	C.wpr_video_stop(v.h)
-	v.handle.Delete()
+	videoRegMu.Lock()
+	delete(videoReg, id)
+	videoRegMu.Unlock()
+	C.wpr_video_stop(h)
+}
+
+func lookupVideo(h C.uintptr_t) *Video {
+	videoRegMu.RLock()
+	v := videoReg[uintptr(h)]
+	videoRegMu.RUnlock()
+	return v
 }
 
 //export wprOnVideoStopped
 func wprOnVideoStopped(h C.uintptr_t, reason *C.char) {
-	v, ok := cgo.Handle(h).Value().(*Video)
-	if !ok {
+	v := lookupVideo(h)
+	if v == nil {
 		return
 	}
 	v.mu.Lock()
@@ -189,7 +225,10 @@ func wprOnVideoStopped(h C.uintptr_t, reason *C.char) {
 		v.mu.Unlock()
 		return
 	}
-	text := C.GoString(reason)
+	var text string
+	if reason != nil {
+		text = C.GoString(reason)
+	}
 	if text == "" {
 		text = "capture stopped"
 	}
@@ -203,7 +242,10 @@ func wprOnVideoStopped(h C.uintptr_t, reason *C.char) {
 
 //export wprVideoReady
 func wprVideoReady(h C.uintptr_t) C.int {
-	v := cgo.Handle(h).Value().(*Video)
+	v := lookupVideo(h)
+	if v == nil {
+		return 0
+	}
 	if v.admit == nil || v.admit() {
 		return 1
 	}
@@ -212,8 +254,11 @@ func wprVideoReady(h C.uintptr_t) C.int {
 
 //export wprOnVideo
 func wprOnVideo(h C.uintptr_t, data *C.uint8_t, n C.int, key C.int, capUs C.int64_t, encUs C.int32_t) {
-	v, ok := cgo.Handle(h).Value().(*Video)
-	if !ok || v.sink == nil {
+	if data == nil || n <= 0 {
+		return
+	}
+	v := lookupVideo(h)
+	if v == nil || v.sink == nil {
 		return
 	}
 	b := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(n))
@@ -226,18 +271,22 @@ type AudioSink func(pcm []float32) // interleaved stereo 48 kHz, valid during th
 
 type Audio struct {
 	h      C.int64_t
-	handle cgo.Handle
+	handle uintptr
 	sink   AudioSink
 	once   sync.Once
 }
 
 func StartAudio(sink AudioSink) (*Audio, error) {
-	a := &Audio{sink: sink}
-	a.handle = cgo.NewHandle(a)
+	a := &Audio{sink: sink, handle: nextCallbackHandle()}
+	audioRegMu.Lock()
+	audioReg[a.handle] = a
+	audioRegMu.Unlock()
 	var errBuf [256]C.char
 	h := C.wpr_audio_start(C.uintptr_t(a.handle), &errBuf[0], 256)
 	if h == 0 {
-		a.handle.Delete()
+		audioRegMu.Lock()
+		delete(audioReg, a.handle)
+		audioRegMu.Unlock()
 		return nil, errors.New(C.GoString(&errBuf[0]))
 	}
 	a.h = h
@@ -246,15 +295,22 @@ func StartAudio(sink AudioSink) (*Audio, error) {
 
 func (a *Audio) Stop() {
 	a.once.Do(func() {
+		audioRegMu.Lock()
+		delete(audioReg, a.handle)
+		audioRegMu.Unlock()
 		C.wpr_audio_stop(a.h)
-		a.handle.Delete()
 	})
 }
 
 //export wprOnAudio
 func wprOnAudio(h C.uintptr_t, pcm *C.float, frames C.int) {
-	a, ok := cgo.Handle(h).Value().(*Audio)
-	if !ok || a.sink == nil {
+	if pcm == nil || frames <= 0 {
+		return
+	}
+	audioRegMu.RLock()
+	a := audioReg[uintptr(h)]
+	audioRegMu.RUnlock()
+	if a == nil || a.sink == nil {
 		return
 	}
 	a.sink(unsafe.Slice((*float32)(unsafe.Pointer(pcm)), int(frames)*2))
@@ -266,29 +322,45 @@ type CursorSink func(rgba []byte, w, h, hotX, hotY int)
 
 type Cursor struct {
 	h      C.int64_t
-	handle cgo.Handle
+	handle uintptr
 	sink   CursorSink
 	once   sync.Once
 }
 
 func StartCursor(sink CursorSink) *Cursor {
-	c := &Cursor{sink: sink}
-	c.handle = cgo.NewHandle(c)
+	c := &Cursor{sink: sink, handle: nextCallbackHandle()}
+	cursorRegMu.Lock()
+	cursorReg[c.handle] = c
+	cursorRegMu.Unlock()
 	c.h = C.wpr_cursor_start(C.uintptr_t(c.handle))
+	if c.h == 0 {
+		cursorRegMu.Lock()
+		delete(cursorReg, c.handle)
+		cursorRegMu.Unlock()
+	}
 	return c
 }
 
 func (c *Cursor) Stop() {
 	c.once.Do(func() {
-		C.wpr_cursor_stop(c.h)
-		c.handle.Delete()
+		cursorRegMu.Lock()
+		delete(cursorReg, c.handle)
+		cursorRegMu.Unlock()
+		if c.h != 0 {
+			C.wpr_cursor_stop(c.h)
+		}
 	})
 }
 
 //export wprOnCursor
 func wprOnCursor(h C.uintptr_t, rgba *C.uint8_t, w, hgt, hx, hy C.int) {
-	c, ok := cgo.Handle(h).Value().(*Cursor)
-	if !ok || c.sink == nil {
+	if rgba == nil || w <= 0 || hgt <= 0 {
+		return
+	}
+	cursorRegMu.RLock()
+	c := cursorReg[uintptr(h)]
+	cursorRegMu.RUnlock()
+	if c == nil || c.sink == nil {
 		return
 	}
 	n := int(w) * int(hgt) * 4

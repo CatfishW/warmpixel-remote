@@ -30,9 +30,10 @@ import (
 // (DNS-rebinding defence).
 
 var (
-	uiToken string
-	subsMu  sync.Mutex
-	subs    = map[chan host.Event]bool{}
+	uiToken    string
+	subsMu     sync.Mutex
+	subs       = map[chan host.Event]bool{}
+	showUIFunc = platformShowUI
 )
 
 func uiBroadcast(e host.Event) {
@@ -96,11 +97,12 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		}
 		return map[string]any{
 			"id": st.DeviceID, "temp": st.TempPassword, "tempRevision": st.TempRevision, "online": a.Online(), "server": st.Server, "name": st.Name,
-			"hasPerm": st.PermPassword != "", "sessions": a.Sessions(), "pairings": pairs,
+			"elevation": elevationMode(), "hasPerm": st.PermPassword != "", "sessions": a.VisibleSessions(), "pairings": pairs,
 			"perms":    map[string]bool{"screen": native.Perm(native.PermScreen), "input": native.Perm(native.PermInput)},
 			"settings": map[string]any{"tempRefresh": st.TempRefresh, "watchOnly": st.WatchOnly, "allowAsk": st.AllowAsk, "allowFiles": st.AllowFiles, "allowClipboard": st.AllowClipboard, "allowAudio": st.AllowAudio, "allowTerminal": st.AllowTerminal, "allowPower": st.AllowPower, "lockOnEnd": st.LockOnEnd, "maxFps": st.MaxFPS, "autostart": autostart.Enabled(), "autoUpdate": !st.NoAutoUpdate},
 			"update":   upd.snapshot(),
 			"version":  host.Version,
+			"lanIPs":   host.LocalLANIPs(),
 			"account":  map[string]any{"user": st.AccountUser, "linked": a.AccountLinked()},
 		}
 	}
@@ -145,6 +147,18 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		}
 	})
 	api("state", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, state()) })
+	api("show", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !showUIFunc() {
+			http.Error(w, "not supported", http.StatusNotImplemented)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
 	upd.onChg = func() { uiBroadcast(host.Event{Type: "update"}) }
 	// 检查更新 / 立即更新 from the settings page.
 	api("update/activity", func(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +186,32 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 		upd.Check(true)
 		writeJSON(w, upd.snapshot())
 	})
+	quitHost := func() {
+		time.Sleep(200 * time.Millisecond)
+		for _, s := range a.Sessions() {
+			a.Kick(s["id"].(string))
+		}
+		os.Exit(0)
+	}
+	var restarting sync.Mutex
+	api("restart-admin", func(w http.ResponseWriter, r *http.Request) {
+		peer, _, err := net.SplitHostPort(r.RemoteAddr)
+		if r.Method != http.MethodPost || r.Header.Get("X-WPR-Token") == "" || err != nil || !net.ParseIP(peer).IsLoopback() || elevationMode() != "standard" || webDir != "" {
+			http.Error(w, "请从本机正式版客户端操作", http.StatusForbidden)
+			return
+		}
+		if !restarting.TryLock() {
+			http.Error(w, "已在等待管理员确认", http.StatusConflict)
+			return
+		}
+		if err := launchElevated(dataDir, addr); err != nil {
+			restarting.Unlock()
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+		go quitHost()
+	})
 	// 退出 (Windows/Linux have no menu-bar item): exit 0 so the supervisor stays down.
 	api("quit", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -179,13 +219,7 @@ func startUI(ctx context.Context, a *host.Agent, upd *updater, addr, webDir, dat
 			return
 		}
 		writeJSON(w, map[string]bool{"ok": true})
-		go func() {
-			time.Sleep(200 * time.Millisecond)
-			for _, s := range a.Sessions() {
-				a.Kick(s["id"].(string))
-			}
-			os.Exit(0)
-		}()
+		go quitHost()
 	})
 	api("temp/refresh", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

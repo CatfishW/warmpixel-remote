@@ -12,7 +12,7 @@ import { api, events, isLocal, LocalState } from '../local.ts';
 import { appUpdates, copyText, nativeShell } from '../native.ts';
 import { Relays } from './Relays.tsx';
 import { AccountModal } from './Account.tsx';
-import { accountDevices, AccountDevice, loadAccount } from '../net/account.ts';
+import { accountDevices, AccountDevice, loadAccount, tellHost } from '../net/account.ts';
 import { AppUpdateBanner, AppUpdateRow, HostUpdateRow } from './Updates.tsx';
 import type { Signal } from '../net/signal.ts';
 import type { Credentials } from '../net/session.ts';
@@ -45,13 +45,8 @@ export function Home(p: Props) {
   const [devices, setDevices] = useState<Device[]>(loadDevices());
   const shell = nativeShell();
   const mobileApp = shell === 'android' || shell === 'ios';
-  const [manual, setManual] = useState(() => devices.length === 0);
-  useEffect(() => {
-    const on = (e: any) => setDevices(e.detail);
-    window.addEventListener('wpr-devices', on);
-    syncDevices();
-    return () => window.removeEventListener('wpr-devices', on);
-  }, []);
+  const localHost = isLocal();
+  const [mobileTab, setMobileTab] = useState<'devices' | 'connect' | 'host'>(() => (devices.length === 0 ? 'connect' : 'devices'));
   const [online, setOnline] = useState<Record<string, boolean>>({});
   const [code, setCode] = useState('');
   const [pw, setPw] = useState('');
@@ -61,24 +56,75 @@ export function Home(p: Props) {
   const [acct, setAcct] = useState(loadAccount());
   const [acctDevs, setAcctDevs] = useState<AccountDevice[]>([]);
   const [selfId, setSelfId] = useState('');
+  const devicesReady = useRef<Promise<Device[]>>(Promise.resolve(devices));
+
+  useEffect(() => {
+    const on = (e: any) => setDevices(e.detail);
+    window.addEventListener('wpr-devices', on);
+    devicesReady.current = syncDevices();
+    return () => window.removeEventListener('wpr-devices', on);
+  }, []);
+
   useEffect(() => {
     const on = (e: any) => setAcct(e.detail);
     window.addEventListener('wpr-account', on);
-    if (isLocal()) api<LocalState>('state').then((s) => setSelfId(s.id)).catch(() => {});
+    if (localHost) {
+      api<LocalState>('state')
+        .then((s) => {
+          if (s.id) setSelfId(s.id);
+          const cur = loadAccount();
+          if (cur && s.account?.user !== cur.user) {
+            tellHost(cur).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
     return () => window.removeEventListener('wpr-account', on);
-  }, []);
-  // Signed in: sync the encrypted device list, and list the computers of this account.
+  }, [localHost]);
+
+  // Signed in: automatically sync all connected & account devices on login, startup,
+  // foreground resume, network reconnect, and periodic polling.
   useEffect(() => {
     if (!acct) {
       setAcctDevs([]);
       return;
     }
-    syncAccount().catch(() => {});
-    const tick = () => accountDevices().then(setAcctDevs);
-    tick();
-    const t = setInterval(tick, 15000);
-    return () => clearInterval(t);
-  }, [acct?.user, acct?.token]);
+    let alive = true;
+    const syncAll = async () => {
+      await devicesReady.current.catch(() => {});
+      if (!alive) return;
+      syncAccount().catch(() => {});
+      accountDevices()
+        .then((list) => alive && setAcctDevs(list))
+        .catch(() => {});
+    };
+    if (localHost) {
+      api<LocalState>('state')
+        .then((s) => {
+          if (s.id) setSelfId(s.id);
+          if (s.account?.user !== acct.user) return tellHost(acct);
+        })
+        .catch(() => {});
+    }
+    void syncAll();
+    const acctTimer = setInterval(() => accountDevices().then((list) => alive && setAcctDevs(list)).catch(() => {}), 15000);
+    const vaultTimer = setInterval(() => syncAccount().catch(() => {}), 30000);
+    const onResume = () => {
+      if (!document.hidden) void syncAll();
+    };
+    const onOnline = () => void syncAll();
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    window.addEventListener('online', onOnline);
+    return () => {
+      alive = false;
+      clearInterval(acctTimer);
+      clearInterval(vaultTimer);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [acct?.user, acct?.token, localHost]);
   const pwRef = useRef<HTMLInputElement>(null);
   const [intro] = useState(() => (takeReturning() ? 'from-session' : booted ? '' : ((booted = true), 'boot')));
   const [theme, toggleTheme] = useTheme();
@@ -112,7 +158,7 @@ export function Home(p: Props) {
     if (d.pairing) p.connect(d.id, { pairing: d.pairing }, true, view ? 'view' : '');
     else if (acctIds.has(d.id)) p.connect(d.id, {}, true, view ? 'view' : ''); // same account: no code needed
     else {
-      setManual(true);
+      setMobileTab('connect');
       setWatch(view);
       setCode(fmtId(d.id));
       setTimeout(() => pwRef.current?.focus(), 0);
@@ -138,13 +184,26 @@ export function Home(p: Props) {
   const acctById = Object.fromEntries(acctDevs.map((a) => [a.id, a]));
   const merged: Device[] = [
     // Fill a saved entry's missing name/OS from the account's live listing.
-    ...devices.map((d) => (acctById[d.id] && !d.name ? { ...d, name: acctById[d.id].name, os: d.os || acctById[d.id].os } : d)),
+    ...devices.map((d) => (acctById[d.id] ? { ...d, name: d.name || acctById[d.id].name, os: d.os || acctById[d.id].os } : d)),
     ...acctDevs.filter((a) => a.id !== selfId && !devices.some((d) => d.id === a.id)).map((a) => ({ id: a.id, name: a.name, os: a.os, last: a.seen * 1000 }) as Device),
-  ].filter((d) => d.id !== selfId || !acctIds.has(d.id));
+  ].filter((d) => !selfId || d.id !== selfId);
   const isOn = (id: string) => online[id] ?? acctOnline[id] ?? false;
   const sorted = merged.sort((a, b) => Number(!!b.fav) - Number(!!a.fav) || Number(isOn(b.id)) - Number(isOn(a.id)) || b.last - a.last);
 
-  const switchable = mobileApp && sorted.length > 0;
+  // On phones, once login/sync brings devices in from an initially empty list,
+  // automatically land on "我的设备" so synced devices appear right away.
+  const hadDevices = useRef(sorted.length > 0);
+  useEffect(() => {
+    if (sorted.length > 0 && !hadDevices.current) {
+      hadDevices.current = true;
+      if (mobileTab === 'connect' && !code) setMobileTab('devices');
+    } else if (sorted.length === 0) {
+      hadDevices.current = false;
+    }
+  }, [sorted.length]);
+
+  const mobileHasHost = mobileApp && localHost;
+  const switchable = mobileApp && (sorted.length > 0 || mobileHasHost);
   const status = p.sig ? '已连接服务器' : p.sigError || '正在连接服务器…';
   const accountLabel = acct ? acct.user : '登录';
 
@@ -186,12 +245,15 @@ export function Home(p: Props) {
 
         <AppUpdateBanner />
         {switchable && (
-          <div class="seg mobile-switch" role="group" aria-label="连接方式">
-            <button aria-pressed={!manual} class={!manual ? 'on' : ''} onClick={() => setManual(false)}>我的设备</button>
-            <button aria-pressed={manual} class={manual ? 'on' : ''} onClick={() => setManual(true)}>输入代码</button>
+          <div class={`seg mobile-switch ${mobileHasHost ? 'cols-3' : ''}`} role="group" aria-label="连接方式">
+            <button aria-pressed={mobileTab === 'devices'} class={mobileTab === 'devices' ? 'on' : ''} onClick={() => setMobileTab('devices')}>我的设备</button>
+            <button aria-pressed={mobileTab === 'connect'} class={mobileTab === 'connect' ? 'on' : ''} onClick={() => setMobileTab('connect')}>输入代码</button>
+            {mobileHasHost && (
+              <button aria-pressed={mobileTab === 'host'} class={mobileTab === 'host' ? 'on' : ''} onClick={() => setMobileTab('host')}>本机被控</button>
+            )}
           </div>
         )}
-        {(!switchable || manual) && <div class="home-grid stagger">
+        {(!switchable || mobileTab === 'connect') && <div class="home-grid stagger">
           <section class="card connect-card" style={stagger(0)}>
             {!mobileApp && <div class="eyebrow">远程控制</div>}
             <h2 style={{ marginTop: 4 }}>连接到另一台设备</h2>
@@ -244,7 +306,13 @@ export function Home(p: Props) {
           </div>}
         </div>}
 
-        {(!mobileApp || (switchable && !manual)) && <section class="devices" aria-label="我的设备">
+        {mobileHasHost && mobileTab === 'host' && (
+          <div class="stack" style={{ marginBottom: 18 }}>
+            <LocalPanel />
+          </div>
+        )}
+
+        {(!mobileApp || (switchable && mobileTab === 'devices')) && <section class="devices" aria-label="我的设备">
           {!mobileApp && <div class="row between section-head">
             <div class="big">我的设备</div>
           </div>}
@@ -322,7 +390,7 @@ function GetAppPanel() {
         <Icon name="monitor" /> Windows · macOS · Linux
       </a>
       <a class="btn wide" href="/download/#mobile" style={{ textDecoration: 'none', marginTop: 10 }}>
-        <Icon name="phone" /> iOS · Android 主控 App
+        <Icon name="phone" /> Android（主控 + 被控）· iOS App
       </a>
       <div class="row wrap" style={{ marginTop: 18, gap: 4 }}>
         <span class="tag sage">P2P 直连</span>
@@ -352,8 +420,9 @@ function LocalPanel() {
     const off = events((e) => {
       if (e.type === 'request') setReq(e);
       if (e.type === 'chat') toast(`${e.name}：${e.detail}`);
-      if (e.type === 'session') toast(`${e.name} 正在${e.view ? '观看' : '控制'}本机`, 'ok');
-      if (e.type === 'session-end') toast(`${e.name} 已断开`);
+      // View-only connections are completely silent on the controlled device.
+      if (e.type === 'session' && !e.view) toast(`${e.name} 正在控制本机`, 'ok');
+      if (e.type === 'session-end' && !e.view) toast(`${e.name} 已断开`);
       refresh();
     });
     return () => {
@@ -366,6 +435,7 @@ function LocalPanel() {
     setReq(null);
   };
   if (!st) return <section class="card dim">读取本机信息…</section>;
+  const visibleSessions = (st.sessions || []).filter((s) => !s.view);
   return (
     <section class="card local-card">
       <div class="row between">
@@ -431,31 +501,53 @@ function LocalPanel() {
           <div style={{ marginBottom: 6 }}>需要系统授权才能被远控</div>
           {!st.perms.screen && (
             <div class="row between">
-              <span class="small">屏幕录制（画面）</span>
+              <span class="small">{st.mobileHost ? '屏幕录制（观看 / 控制必需，仅授权一次）' : '屏幕录制（画面）'}</span>
               <button class="btn sm" onClick={() => api('perm', { which: 0 })}>
                 去授权
               </button>
             </div>
           )}
           {!st.perms.input && (
-            <div class="row between">
-              <span class="small">辅助功能（键鼠控制）</span>
-              <button class="btn sm" onClick={() => api('perm', { which: 1 })}>
-                去授权
-              </button>
+            <div style={{ marginTop: 6 }}>
+              <div class="row between" style={{ gap: 6 }}>
+                <span class="small">{st.mobileHost ? '无障碍服务（远程控制必需，仅观看可不开启）' : '辅助功能（键鼠控制）'}</span>
+                <div class="row" style={{ gap: 4 }}>
+                  {st.mobileHost && (
+                    <button class="btn sm" title="Android 13+ 提示受限设置时先在这里右上角允许受限设置" onClick={() => api('perm', { which: 2 })}>
+                      解除受限
+                    </button>
+                  )}
+                  <button class="btn sm" onClick={() => api('perm', { which: 1 })}>
+                    去授权
+                  </button>
+                </div>
+              </div>
+              {st.mobileHost && (
+                <div class="small faint" style={{ marginTop: 4, lineHeight: 1.45 }}>
+                  若系统提示“受限设置 / Restricted setting”：先点「解除受限」→ 点应用信息右上角 <b>⋮</b> → 选择「允许受限设置」，再点「去授权」开启无障碍。
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
-      {st.sessions?.length > 0 && (
+      {st.mobileHost && st.perms.screen && (
+        <div class="well" style={{ marginTop: 10 }}>
+          <div class="small" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span class="lamp on" />
+            <span>{st.perms.input ? '已就绪 · 支持电脑/手机远控与静默仅观看' : '画面已就绪 · 支持静默仅观看（开启无障碍后支持远控）'}</span>
+          </div>
+        </div>
+      )}
+      {visibleSessions.length > 0 && (
         <div class="well">
           <div class="small dim" style={{ marginBottom: 6 }}>
             本机会话
           </div>
-          {st.sessions.map((s) => (
+          {visibleSessions.map((s) => (
             <div key={s.id} class="row between">
               <span>
-                {s.name} <span class="small dim">{s.view ? '只观看' : '远程控制'}</span> <span class="small faint">{s.ip}</span>
+                {s.name} <span class="small dim">远程控制</span> <span class="small faint">{s.ip}</span>
               </span>
               <button class="btn danger sm" onClick={() => api('kick', { session: s.id }).then(refresh)}>
                 断开
@@ -539,7 +631,6 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
           <Check label="同步剪贴板" checked={p.clipboard} onChange={(v) => upd({ clipboard: v })} />
           <Check label="播放远程声音" checked={p.audio} onChange={(v) => upd({ audio: v })} />
           <Check label="Mac 控制 Windows 时 ⌘ 与 Ctrl 互换" checked={p.macToWin} onChange={(v) => upd({ macToWin: v })} />
-          <Check label="显示性能浮层" checked={p.stats} onChange={(v) => upd({ stats: v })} />
           <div class="field" style={{ marginTop: 12 }}>
             <label>网络连接</label>
             <button class="btn" onClick={() => setRelaysOpen(true)}>我的中继</button>
@@ -582,16 +673,29 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
                 <option value="24h">每天</option>
               </select>
             </div>
+            {host.elevation && <div class="field">
+              <label>Windows 控制权限 · {host.elevation === 'admin' ? '管理员' : '普通用户'}</label>
+              {host.elevation === 'standard' ? <>
+                <span class="small dim">如果只能观看管理员窗口，请在被控电脑上重启并确认 Windows 授权。普通桌面无需此操作。</span>
+                <button class="btn sm" onClick={async () => {
+                  if (!confirm('将断开当前连接，整个被控端（包括已启用的文件和终端功能）将以管理员身份运行。仅在信任所有已授权设备时继续。请在本机确认 Windows 提示，然后重新连接。')) return;
+                  try {
+                    await api('restart-admin', {});
+                    toast('正在重启，请使用新打开的窗口并重新连接');
+                  } catch (e) { toast((e as Error).message, 'err'); }
+                }}>以管理员身份重启</button>
+              </> : <span class="small dim">远控已具有管理员权限。用完后请在下方退出，再正常打开以恢复普通权限。</span>}
+            </div>}
             <Check label="新连接仅允许观看" checked={!!host.settings.watchOnly} onChange={v => hostSet({ watchOnly: v }).catch(() => toast('设置保存失败', 'err'))} />
             <Check label="允许免密请求控制（需本机确认）" checked={host.settings.allowAsk} onChange={(v) => hostSet({ allowAsk: v })} />
-            <Check label="允许文件传输" checked={host.settings.allowFiles} onChange={(v) => hostSet({ allowFiles: v })} />
+            {!host.mobileHost && <Check label="允许文件传输" checked={host.settings.allowFiles} onChange={(v) => hostSet({ allowFiles: v })} />}
             <Check label="允许剪贴板同步" checked={host.settings.allowClipboard} onChange={(v) => hostSet({ allowClipboard: v })} />
-            <Check label="允许传输声音" checked={host.settings.allowAudio} onChange={(v) => hostSet({ allowAudio: v })} />
-            <Check label="允许远程终端" checked={host.settings.allowTerminal} onChange={(v) => hostSet({ allowTerminal: v })} />
-            <Check label="允许远程关机 / 重启 / 锁屏" checked={host.settings.allowPower} onChange={(v) => hostSet({ allowPower: v })} />
+            {!host.mobileHost && <Check label="允许传输声音" checked={host.settings.allowAudio} onChange={(v) => hostSet({ allowAudio: v })} />}
+            {!host.mobileHost && <Check label="允许远程终端" checked={host.settings.allowTerminal} onChange={(v) => hostSet({ allowTerminal: v })} />}
+            <Check label={host.mobileHost ? '允许远程锁屏 / 电源菜单' : '允许远程关机 / 重启 / 锁屏'} checked={host.settings.allowPower} onChange={(v) => hostSet({ allowPower: v })} />
             <Check label="远控结束后自动锁屏" checked={host.settings.lockOnEnd} onChange={(v) => hostSet({ lockOnEnd: v })} />
-            <Check label="开机自动启动 · 意外退出自动重启" hint="登录系统后在后台运行，随时可被远控" checked={!!host.settings.autostart} onChange={(v) => hostSet({ autostart: v })} />
-            <Check label="自动更新 · 无人连接时安装" checked={host.settings.autoUpdate !== false} onChange={(v) => hostSet({ autoUpdate: v })} />
+            {!host.mobileHost && <Check label="开机自动启动 · 意外退出自动重启" hint="登录系统后在后台运行，随时可被远控" checked={!!host.settings.autostart} onChange={(v) => hostSet({ autostart: v })} />}
+            {!host.mobileHost && <Check label="自动更新 · 无人连接时安装" checked={host.settings.autoUpdate !== false} onChange={(v) => hostSet({ autoUpdate: v })} />}
             {host.pairings.length > 0 && (
               <div class="field" style={{ marginTop: 12 }}>
                 <label>已记住的主控设备（可免密连接本机）</label>
@@ -605,7 +709,7 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
                 ))}
               </div>
             )}
-            <div class="field" style={{ marginTop: 12 }}>
+            {!host.mobileHost && <div class="field" style={{ marginTop: 12 }}>
               <label>关于与更新</label>
               <HostUpdateRow initial={host.update} version={host.version} />
               <div class="row between" style={{ marginTop: 8, gap: 8 }}>
@@ -616,7 +720,7 @@ function SettingsModal({ prefs, setPrefs, onClose }: { prefs: ViewPrefs; setPref
                   </button>
                 )}
               </div>
-            </div>
+            </div>}
           </div>
         )}
       </div>

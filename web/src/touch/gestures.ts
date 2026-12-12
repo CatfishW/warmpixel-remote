@@ -75,6 +75,22 @@ export class Zoom {
   reset() {
     this.set(1, 0, 0);
   }
+  /** Cycle zoom steps (1× → 1.75× → 2.5× → 1×) around a focal point in client px. */
+  cycle(fx?: number, fy?: number): number {
+    const next = this.z < 1.35 ? 1.75 : this.z < 2.2 ? 2.5 : 1;
+    if (next === 1) {
+      this.reset();
+      return 1;
+    }
+    const b = this.base();
+    const { W, H } = this.view();
+    const cx = fx ?? b.x + b.w / 2;
+    const cy = fy ?? b.y + b.h / 2;
+    const ux = (cx - this.tx) / this.z;
+    const uy = (cy - this.ty) / this.z;
+    this.set(next, W / 2 - next * ux, H / 2 - next * uy);
+    return this.z;
+  }
   setPad(px: number) {
     if (Math.abs(px - this.pad) < 1) return;
     this.pad = px;
@@ -116,6 +132,8 @@ export interface PadCtx {
   flash: (x: number, y: number, kind: 'tap' | 'long' | 'two') => void;
   /** a click was sent — release one-shot sticky modifiers */
   afterClick: () => void;
+  /** when true, primary taps/drags emit right mouse button (UU 右键点击模式) */
+  rightMode?: () => boolean;
 }
 
 interface Pt {
@@ -143,6 +161,7 @@ export class Pad {
   private tapDrag = false;
   private lastTap = { t: 0, x: 0, y: 0 };
   private longT = 0;
+  private dragBtn = 0;
   private dragging = false;
   private primary = -1;
   private vel = 0;
@@ -257,11 +276,13 @@ export class Pad {
           clearTimeout(this.longT);
           if (mode === 'direct') {
             const q0 = this.norm(p.x0, p.y0, true)!;
-            this.c.s.input(P.button(0, true, q0));
+            this.dragBtn = this.c.rightMode?.() ? 1 : 0;
+            this.c.s.input(P.button(this.dragBtn, true, q0));
             this.dragging = true;
             this.phase = 'drag';
           } else if (this.tapDrag) {
-            this.c.s.input(P.button(0, true, this.cur));
+            this.dragBtn = this.c.rightMode?.() ? 1 : 0;
+            this.c.s.input(P.button(this.dragBtn, true, this.cur));
             this.dragging = true;
             this.phase = 'drag';
             this.c.keys.buzz(10);
@@ -422,18 +443,20 @@ export class Pad {
 
   private tap(p: Pt, mode: string) {
     const now = performance.now();
+    const btn = this.c.rightMode?.() ? 1 : 0;
+    const flashKind = btn === 1 ? 'long' : 'tap';
     if (mode === 'trackpad') {
-      this.c.s.input(P.button(0, true, this.cur));
-      this.c.s.input(P.button(0, false, this.cur));
+      this.c.s.input(P.button(btn, true, this.cur));
+      this.c.s.input(P.button(btn, false, this.cur));
       this.lastTap = { t: now, x: p.x, y: p.y };
       const [cx, cy] = this.cursorClient();
-      this.c.flash(cx, cy, 'tap');
+      this.c.flash(cx, cy, flashKind);
     } else {
       const q = this.norm(p.x0, p.y0);
       if (!q) return;
-      this.c.s.input(P.button(0, true, q));
-      this.c.s.input(P.button(0, false, q));
-      this.c.flash(p.x0, p.y0, 'tap');
+      this.c.s.input(P.button(btn, true, q));
+      this.c.s.input(P.button(btn, false, q));
+      this.c.flash(p.x0, p.y0, flashKind);
     }
     this.c.afterClick();
   }
@@ -489,7 +512,7 @@ export class Pad {
     if (!this.dragging) return;
     this.dragging = false;
     const q = this.mode() === 'direct' ? this.norm(p.x, p.y, true)! : this.cur;
-    this.c.s.input(P.button(0, false, q));
+    this.c.s.input(P.button(this.dragBtn, false, q));
     this.c.afterClick();
   }
 

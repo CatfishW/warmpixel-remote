@@ -3,8 +3,9 @@
 //   "WPK1-" + base64url( deflate( compact JSON ) )       (zlib "deflate" format)
 //   "WPK1-" + base64url( compact JSON )                  (when CompressionStream is missing)
 // The decoder tells the two apart by the first byte (0x78 = zlib header, '{' = JSON).
+import type { TouchIconId } from './icons.tsx';
 import { PRESETS } from './presets.ts';
-import { clamp, KIND_ORDER, uid, type El, type Kind, type Layout, type Step } from './types.ts';
+import { ACTION_ORDER, clamp, KIND_ORDER, uid, type ActionId, type El, type FolderItem, type Kind, type Layout, type Shape, type Step } from './types.ts';
 
 const K_LAYOUTS = 'wpr.touch.layouts';
 const K_HOSTS = 'wpr.touch.hosts';
@@ -55,9 +56,10 @@ export interface TouchUI {
   ball: { x: number; y: number };
   ballL: { x: number; y: number };
   kpage: number;
+  railCollapsed?: boolean;
 }
 export function loadUI(): TouchUI {
-  const d: TouchUI = { ball: { x: 0, y: 0.3 }, ballL: { x: 0, y: 0.3 }, kpage: 0 };
+  const d: TouchUI = { ball: { x: 0, y: 0.3 }, ballL: { x: 0, y: 0.3 }, kpage: 0, railCollapsed: false };
   const u = read<Partial<TouchUI>>(K_UI, {});
   return { ...d, ...u, ball: { ...d.ball, ...(u.ball || {}) }, ballL: { ...d.ballL, ...(u.ballL || {}) } };
 }
@@ -71,7 +73,20 @@ export function cloneLayout(l: Layout, name?: string): Layout {
     id: 'u' + uid(),
     name: name ?? l.name,
     op: l.op,
-    els: l.els.map((e) => ({ ...e, id: uid(), codes: e.codes && [...e.codes], dirs: e.dirs && [...e.dirs], steps: e.steps?.map((s) => ({ ...s })) })),
+    cat: l.cat,
+    els: l.els.map((e) => ({
+      ...e,
+      id: uid(),
+      codes: e.codes && [...e.codes],
+      dirs: e.dirs && [...e.dirs],
+      steps: e.steps?.map((s) => ({ ...s })),
+      items: e.items?.map((it) => ({
+        ...it,
+        id: uid(),
+        codes: it.codes && [...it.codes],
+        steps: it.steps?.map((s) => ({ ...s })),
+      })),
+    })),
     t: Date.now(),
   };
 }
@@ -96,6 +111,27 @@ function unpackStep(s: string): Step | null {
   return a && v ? { a, c: unab(v) } : null;
 }
 
+function packFolderItem(it: FolderItem) {
+  const o: Record<string, unknown> = {};
+  if (it.label) o.l = it.label;
+  if (it.codes?.length) o.c = it.codes.map(ab).join(' ');
+  if (it.steps?.length) o.s = it.steps.map(packStep);
+  if (it.act) o.ac = it.act;
+  if (it.icon) o.ic = it.icon;
+  return o;
+}
+
+function unpackFolderItem(o: any): FolderItem | null {
+  if (!o || typeof o !== 'object') return null;
+  const it: FolderItem = { id: uid() };
+  if (typeof o.l === 'string') it.label = o.l.slice(0, 16);
+  if (typeof o.c === 'string' && o.c) it.codes = o.c.split(' ').filter(Boolean).slice(0, 8).map(unab);
+  if (Array.isArray(o.s)) it.steps = o.s.slice(0, 100).map(unpackStep).filter(Boolean) as Step[];
+  if (typeof o.ac === 'string' && ACTION_ORDER.includes(o.ac as ActionId)) it.act = o.ac as ActionId;
+  if (typeof o.ic === 'string') it.icon = o.ic.slice(0, 24) as TouchIconId;
+  return it;
+}
+
 export function packLayout(l: Layout) {
   return {
     v: 1,
@@ -105,9 +141,14 @@ export function packLayout(l: Layout) {
       const o: Record<string, unknown> = { k: e.k, x: Math.round(e.x * 1000), y: Math.round(e.y * 1000), w: Math.round(e.w), h: Math.round(e.h) };
       if (e.label) o.l = e.label;
       if (e.op != null && e.op !== 1) o.p = r2(e.op);
+      if (e.shape) o.sh = e.shape;
+      if (e.icon) o.ic = e.icon;
       if (e.codes?.length) o.c = e.codes.map(ab).join(' ');
       if (e.rate) o.r = e.rate;
       if (e.steps?.length) o.s = e.steps.map(packStep);
+      if (e.act) o.ac = e.act;
+      if (e.fstyle) o.fs = e.fstyle === 'list' ? 'l' : 'w';
+      if (e.items?.length) o.it = e.items.map(packFolderItem);
       if (e.mode) o.m = e.mode;
       if (e.dirs?.length) o.d = e.dirs.map(ab).join(' ');
       if (e.edge) o.g = ab(e.edge);
@@ -126,21 +167,27 @@ export function unpackLayout(j: any): Layout {
   const codes = (s: unknown) => (typeof s === 'string' && s ? s.split(' ').filter(Boolean).slice(0, 8).map(unab) : undefined);
   const num = (v: unknown, d: number, a: number, b: number) => (typeof v === 'number' && isFinite(v) ? clamp(v, a, b) : d);
   const els: El[] = [];
-  for (const o of j.e.slice(0, 80)) {
+  for (const o of j.e.slice(0, 100)) {
     if (!o || !KIND_ORDER.includes(o.k)) continue;
     const e: El = {
       id: uid(),
       k: o.k as Kind,
       x: num(o.x, 500, 0, 1000) / 1000,
       y: num(o.y, 500, 0, 1000) / 1000,
-      w: num(o.w, 64, 24, 2000),
-      h: num(o.h, 64, 24, 2000),
+      w: num(o.w, 56, 24, 2000),
+      h: num(o.h, 56, 24, 2000),
     };
     if (typeof o.l === 'string') e.label = o.l.slice(0, 24);
     if (o.p != null) e.op = num(o.p, 1, 0, 1);
+    if (['circle', 'round', 'rect'].includes(o.sh)) e.shape = o.sh as Shape;
+    if (typeof o.ic === 'string') e.icon = o.ic.slice(0, 24) as TouchIconId;
     if (o.c) e.codes = codes(o.c);
     if (o.r != null) e.rate = num(o.r, 10, 1, 30);
     if (Array.isArray(o.s)) e.steps = o.s.slice(0, 200).map(unpackStep).filter(Boolean) as Step[];
+    if (typeof o.ac === 'string' && ACTION_ORDER.includes(o.ac as ActionId)) e.act = o.ac as ActionId;
+    if (o.fs === 'l' || o.fs === 'list') e.fstyle = 'list';
+    else if (o.fs === 'w' || o.fs === 'wheel') e.fstyle = 'wheel';
+    if (Array.isArray(o.it)) e.items = o.it.slice(0, 10).map(unpackFolderItem).filter(Boolean) as FolderItem[];
     if (['wasd', 'arrows', 'mouse', 'custom'].includes(o.m)) e.mode = o.m;
     if (o.d) e.dirs = codes(o.d);
     if (typeof o.g === 'string') e.edge = unab(o.g);
@@ -151,7 +198,7 @@ export function unpackLayout(j: any): Layout {
     if (typeof o.t === 'string') e.to = o.t.slice(0, 40);
     els.push(e);
   }
-  return { id: 'u' + uid(), name: (typeof j.n === 'string' && j.n.slice(0, 24)) || '导入的键位', op: num(j.o, 0.8, 0.05, 1), els, t: Date.now() };
+  return { id: 'u' + uid(), name: (typeof j.n === 'string' && j.n.slice(0, 24)) || '导入的键位', op: num(j.o, 0.85, 0.05, 1), els, t: Date.now() };
 }
 
 const b64u = (b: Uint8Array) => {

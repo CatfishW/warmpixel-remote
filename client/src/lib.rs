@@ -3,6 +3,8 @@
 mod auth;
 #[cfg(target_arch = "wasm32")]
 mod peer;
+#[path = "../../runtime/src/motion.rs"]
+mod motion;
 mod quality;
 
 pub use auth::Handshake;

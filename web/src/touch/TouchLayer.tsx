@@ -1,11 +1,7 @@
-// Mobile touch input for Warmpixel Remote — see docs/TOUCH.md.
+// Mobile touch input for Warmpixel Remote — see docs/TOUCH.md & docs/UU-TOUCH-ANALYSIS.md.
 // Pointer modes (触控板 / 直接点击 / 游戏视角), pinch-zoom, virtual keyboard + IME,
-// custom key layouts (键位) with an editor and share codes, and a floating control.
-//
-// Every touch is routed per pointer id: key elements, keyboard keys and the
-// background gesture recogniser all run simultaneously and send input on
-// pointerdown. Anything held is released on cancel, layout change, page hide
-// and unmount.
+// UU-style translucent circular key layouts with semantic mouse/scroll/action widgets,
+// radial wheel & list folders, right-edge quick rail, and a non-blocking key customizer.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import * as P from '../input/proto.ts';
 import type { RemoteSession } from '../net/session.ts';
@@ -14,15 +10,17 @@ import type { VideoGeom } from '../ui/SessionView.tsx';
 import { toast } from '../ui/common.tsx';
 import '../styles/touch.css';
 import { Ball, Menu } from './ball.tsx';
-import { ElView, startEl, type ElCtx, type Track } from './elements.tsx';
+import { ElView, fireFolderItem, FolderOverlay, startEl, type ElCtx, type FolderPopupState, type Track } from './elements.tsx';
 import { Keys, Rel, Wheel, type Sess } from './engine.ts';
 import { Pad, Zoom } from './gestures.ts';
+import { VecCursor } from './icons.tsx';
 import { ImeBar, Kbd, Keyboard } from './keyboard.tsx';
 import { Picker } from './picker.tsx';
 import { PixCursor } from './pix.tsx';
 import { PRESETS } from './presets.ts';
+import { QuickRail } from './rail.tsx';
 import { allLayouts, cloneLayout, decodeShare, encodeShare, findLayout, hostLayout, loadLayouts, loadUI, saveLayouts, saveUI, setHostLayout, type TouchUI } from './storage.ts';
-import { uid, type Layout } from './types.ts';
+import { uid, type ActionId, type Layout } from './types.ts';
 
 type MutableRef<T> = { current: T };
 
@@ -65,7 +63,14 @@ export function TouchLayer(props: TouchProps) {
   const editingRef = useRef(editing);
   editingRef.current = editing;
   const [Ed, setEd] = useState<any>(null);
-  const [zoomed, setZoomed] = useState(false);
+  const [zoomLevel, setZoomLevel] = useState(1);
+  const [peeking, setPeeking] = useState(false);
+  const [rightMode, setRightMode] = useState(false);
+  const rightModeRef = useRef(false);
+  rightModeRef.current = rightMode;
+  const [openFolder, setOpenFolderState] = useState<FolderPopupState | null>(null);
+  const openFolderRef = useRef<FolderPopupState | null>(null);
+  openFolderRef.current = openFolder;
   const [land, setLand] = useState(() => innerWidth > innerHeight);
   const [, setTick] = useState(0);
 
@@ -79,12 +84,28 @@ export function TouchLayer(props: TouchProps) {
   const imeRef = useRef<HTMLInputElement>(null);
   const routes = useRef(new Map<number, Route>()).current;
 
+  const mac = (s as any).hello?.host?.os === 'darwin';
+  const macRef = useRef(mac);
+  macRef.current = mac;
+
   const setUI = (u: Partial<TouchUI>) =>
     setUIState((o) => {
       const n = { ...o, ...u };
       saveUI(n);
       return n;
     });
+
+  const setOpenFolder = (f: FolderPopupState | null) => {
+    openFolderRef.current = f;
+    setOpenFolderState(f);
+  };
+
+  const openIme = () => {
+    imeRef.current?.focus({ preventScroll: true });
+    setImeOn(true);
+    setKbdOn(false);
+    setMenu(false);
+  };
 
   // ---- per-session engine
   const eng = useMemo(() => {
@@ -106,7 +127,7 @@ export function TouchLayer(props: TouchProps) {
       () => live.current.remeasure(),
       geom,
       (z) => {
-        setZoomed(z > 1.001);
+        setZoomLevel(z);
         placeCursor();
       },
     );
@@ -130,9 +151,75 @@ export function TouchLayer(props: TouchProps) {
       toggleKbd: (show) => setKbdOn((v) => show ?? !v),
       flash,
       afterClick: () => kbd.releaseOnce(),
+      rightMode: () => rightModeRef.current,
     });
     const toggles = new Set<string>();
     const macros = new Map<string, () => void>();
+
+    const sendDesktop = () => {
+      keys.buzz(10);
+      if (macRef.current) void keys.tap(['F11'], 28);
+      else void keys.tap(['MetaLeft', 'KeyD'], 28);
+    };
+    const sendWindows = () => {
+      keys.buzz(10);
+      if (macRef.current) void keys.tap(['ControlLeft', 'ArrowUp'], 28);
+      else void keys.tap(['MetaLeft', 'Tab'], 28);
+    };
+
+    const runAction = (act: ActionId) => {
+      switch (act) {
+        case 'keyboard':
+          setKbdOn((v) => !v);
+          setMenu(false);
+          break;
+        case 'ime':
+          openIme();
+          break;
+        case 'zoom': {
+          const [cx, cy] = pad.cursorClient();
+          const z = zoom.cycle(cx, cy);
+          toast(z > 1.05 ? `缩放 ${z.toFixed(2).replace(/\.00$/, '')}×` : '缩放已复位');
+          break;
+        }
+        case 'desktop':
+          sendDesktop();
+          break;
+        case 'windows':
+          sendWindows();
+          break;
+        case 'peek':
+          setPeeking((v) => !v);
+          break;
+        case 'rmode':
+          setRightMode((v) => {
+            const next = !v;
+            toast(next ? '已开启右键点击模式（轻点即右键）' : '已恢复左键点击');
+            return next;
+          });
+          break;
+        case 'ops':
+          setMenu((m) => !m);
+          break;
+        case 'mode': {
+          const order: ViewPrefs['touchMode'][] = ['trackpad', 'direct', 'game'];
+          const names: Record<ViewPrefs['touchMode'], string> = { trackpad: '触控板', direct: '直接点击', game: '游戏视角' };
+          const cur = prefsRef.current.touchMode || 'trackpad';
+          const next = order[(order.indexOf(cur) + 1) % order.length];
+          live.current.setPrefs({ touchMode: next });
+          toast('指针模式：' + names[next]);
+          break;
+        }
+        case 'fit':
+          if (live.current.onFit) live.current.onFit();
+          else {
+            zoom.reset();
+            placeCursor();
+          }
+          break;
+      }
+    };
+
     const ctx: ElCtx = {
       s: sess,
       keys,
@@ -146,8 +233,14 @@ export function TouchLayer(props: TouchProps) {
         const l = findLayout(customRef.current, id);
         if (!l) return toast('目标键位不存在（可能是别人的自定义键位）', 'err');
         live.current.setPrefs({ layout: id, touchKeys: true });
+        setHostLayout(sess.hostId, id);
         toast('键位：' + l.name);
       },
+      runAction,
+      activeActions: new Set<ActionId>(),
+      zoomLevel: 1,
+      openFolder: null,
+      setOpenFolder,
       macros,
       setCursor: (q) => {
         pad.cur = q;
@@ -155,11 +248,11 @@ export function TouchLayer(props: TouchProps) {
         placeCursor();
       },
     };
-    /** Drop every held key / button / gesture. hostToo also asks the host to release everything. */
     const releaseAll = (hostToo: boolean) => {
       for (const r of routes.values()) r.t.cancel();
       routes.clear();
       pad.cancelAll();
+      setOpenFolder(null);
       for (const c of [...macros.values()]) c();
       macros.clear();
       if (toggles.size) {
@@ -169,8 +262,17 @@ export function TouchLayer(props: TouchProps) {
       kbd.reset();
       keys.releaseAll(hostToo);
     };
-    return { keys, kbd, zoom, pad, ctx, placeCursor, releaseAll };
+    return { keys, kbd, zoom, pad, ctx, placeCursor, releaseAll, sendDesktop, sendWindows };
   }, [s]);
+
+  // Keep live visual refs on ctx synchronized
+  eng.ctx.openFolder = openFolder;
+  eng.ctx.zoomLevel = zoomLevel;
+  eng.ctx.activeActions.clear();
+  if (zoomLevel > 1.05) eng.ctx.activeActions.add('zoom');
+  if (peeking) eng.ctx.activeActions.add('peek');
+  if (rightMode) eng.ctx.activeActions.add('rmode');
+  if (kbdOn) eng.ctx.activeActions.add('keyboard');
 
   // ---- pointer router + safety nets
   useEffect(() => {
@@ -199,6 +301,7 @@ export function TouchLayer(props: TouchProps) {
       }
       if (t.closest?.('[data-block]')) return;
       setMenu(false);
+      if (openFolderRef.current?.sticky) setOpenFolder(null);
       pad.down(e);
       const id = e.pointerId;
       routes.set(id, { t: { move: (ev) => pad.move(ev), up: (ev) => pad.up(ev), cancel: () => pad.cancel(id) }, kind: 'bg' });
@@ -225,11 +328,9 @@ export function TouchLayer(props: TouchProps) {
       routes.delete(e.pointerId);
       r.t.cancel();
     };
-    // keep the browser from scrolling / zooming / selecting / long-press menus over the picture
     const touch = (e: TouchEvent) => {
       if (!isUI(e.target) && e.cancelable) e.preventDefault();
     };
-    // safety net: every finger is up but some route never got its pointerup
     const touchEnd = (e: TouchEvent) => {
       if (e.touches.length) return;
       setTimeout(() => {
@@ -241,7 +342,7 @@ export function TouchLayer(props: TouchProps) {
     };
     const noGesture = (e: Event) => e.preventDefault();
     const ctxMenu = (e: Event) => !isUI(e.target) && e.preventDefault();
-    const hw = new Set<string>(); // keys held on a hardware keyboard
+    const hw = new Set<string>();
     const hide = () => {
       if (!document.hidden) return;
       hw.clear();
@@ -254,6 +355,7 @@ export function TouchLayer(props: TouchProps) {
     const resize = () => {
       setLand(innerWidth > innerHeight);
       zoom.invalidate();
+      setOpenFolder(null);
       requestAnimationFrame(placeCursor);
     };
     const v = video.current;
@@ -261,7 +363,6 @@ export function TouchLayer(props: TouchProps) {
       const p = (ev as CustomEvent).detail;
       if (p && typeof p.x === 'number') pad.hostCursor(p.x, p.y);
     };
-    // a hardware keyboard on a tablet: forward keys when no text field has focus
     const kd = (e: KeyboardEvent) => {
       if (isField(e.target) || e.isComposing || editingRef.current) return;
       const b = P.key(e.code, true);
@@ -270,7 +371,7 @@ export function TouchLayer(props: TouchProps) {
       if (!hw.has(e.code)) {
         hw.add(e.code);
         keys.down(e.code);
-      } else sess.input(b); // autorepeat: repeated key-down, like a real keyboard
+      } else sess.input(b);
     };
     const ku = (e: KeyboardEvent) => {
       if (!hw.delete(e.code)) return;
@@ -320,16 +421,18 @@ export function TouchLayer(props: TouchProps) {
     };
   }, [eng]);
 
-  // switching layouts (or editing one) releases everything the old one held
   useEffect(() => () => eng.releaseAll(false), [layout, eng]);
-  // cursor indicator follows mode changes
   useEffect(() => eng.placeCursor(), [prefs.touchMode, editing, eng]);
 
-  // per-host default layout
+  // Per-host default layout (plus smart first-time macOS preset recommendation)
   useEffect(() => {
     const id = hostLayout(s.hostId);
-    if (id && id !== prefsRef.current.layout && findLayout(customRef.current, id)) setPrefs({ layout: id });
-  }, [s]);
+    if (id && id !== prefsRef.current.layout && findLayout(customRef.current, id)) {
+      setPrefs({ layout: id });
+    } else if (!id && mac && prefsRef.current.layout === 'office') {
+      setPrefs({ layout: 'mac-pro' });
+    }
+  }, [s, mac]);
 
   // ---- actions
   const nameOf = (id: string) => findLayout(custom, id)?.name;
@@ -337,6 +440,8 @@ export function TouchLayer(props: TouchProps) {
     setPrefs({ layout: id, touchKeys: true });
     setHostLayout(s.hostId, id);
     setPicker(false);
+    setPeeking(false);
+    setOpenFolder(null);
     const l = findLayout(custom, id);
     if (l) toast('键位：' + l.name);
   };
@@ -354,6 +459,7 @@ export function TouchLayer(props: TouchProps) {
     setPicker(false);
     setMenu(false);
     setKbdOn(false);
+    setPeeking(false);
     setEditing(draft);
   };
   const saveEdit = (l: Layout) => {
@@ -374,7 +480,7 @@ export function TouchLayer(props: TouchProps) {
     const list = custom.filter((x) => x.id !== id);
     setCustom(list);
     saveLayouts(list);
-    if (prefs.layout === id) setPrefs({ layout: 'office' });
+    if (prefs.layout === id) setPrefs({ layout: mac ? 'mac-pro' : 'office' });
     toast('已删除');
   };
   const importCode = async (code: string) => {
@@ -394,38 +500,94 @@ export function TouchLayer(props: TouchProps) {
       return false;
     }
   };
-  const openIme = () => {
-    // focus synchronously inside the tap so the phone keyboard is allowed to open
-    imeRef.current?.focus({ preventScroll: true });
-    setImeOn(true);
-    setKbdOn(false);
-    setMenu(false);
-  };
   const releaseKeys = () => {
     eng.releaseAll(true);
     setMenu(false);
     toast('已松开所有按键');
   };
+
   useEffect(() => {
     eng.zoom.invalidate();
     eng.placeCursor();
   }, [eng, prefs.scale, props.pictureReset]);
 
-  const mac = (s as any).hello?.host?.os === 'darwin';
+  const uu = prefs.touchStyle !== 'pixel';
+  const showRail = prefs.touchRail !== false;
+  const quickIds = mac ? ['uu-mac-shot', 'mac-pro', 'mac-full', 'office'] : ['win-pro', 'office', 'uu-mac-shot', 'fps'];
+  const quickPresets = quickIds.map((id) => PRESETS.find((x) => x.id === id)).filter(Boolean) as Layout[];
+  const zoomed = zoomLevel > 1.001;
+  const hasActiveMode = rightMode || peeking || zoomed;
 
   return (
-    <div class="tl-root" ref={root}>
+    <div class={`tl-root${uu ? ' tl-uu' : ''}`} ref={root}>
       <div class="tl-safe">
-        {!editing && prefs.touchKeys !== false && layout.els.map((el) => <ElView key={el.id} el={el} op={(el.op ?? 1) * layout.op} locked={eng.ctx.toggles.has(el.id)} names={nameOf} />)}
-        {!editing && <Ball pos={land ? ui.ballL : ui.ball} setPos={(b) => setUI(land ? { ballL: b } : { ball: b })} onTap={() => setMenu((m) => !m)} open={menu} />}
+        {!editing &&
+          prefs.touchKeys !== false &&
+          layout.els.map((el) => {
+            if (peeking && !(el.k === 'action' && el.act === 'peek')) return null;
+            const actOn = el.k === 'action' && el.act ? eng.ctx.activeActions.has(el.act) : openFolder?.el.id === el.id;
+            return (
+              <ElView
+                key={el.id}
+                el={el}
+                op={(el.op ?? 1) * layout.op}
+                locked={eng.ctx.toggles.has(el.id)}
+                active={actOn}
+                zoomLevel={zoomLevel}
+                names={nameOf}
+                uu={uu}
+              />
+            );
+          })}
+
+        {!editing && rightMode && (
+          <button type="button" class="tl-status-pill tl-ui" onClick={() => setRightMode(false)}>
+            右键点击模式 · 点此退出
+          </button>
+        )}
+
+        {!editing && showRail && (
+          <QuickRail
+            collapsed={!!ui.railCollapsed}
+            onToggleCollapse={() => setUI({ railCollapsed: !ui.railCollapsed })}
+            menuOpen={menu}
+            kbdOn={kbdOn}
+            hasActiveMode={hasActiveMode}
+            onOps={() => setMenu((m) => !m)}
+            onKbd={() => (setKbdOn((v) => !v), setMenu(false))}
+            onIme={openIme}
+            onDesktop={() => eng.sendDesktop()}
+            onWindows={() => eng.sendWindows()}
+          />
+        )}
+
+        {!editing && !showRail && (
+          <Ball
+            pos={land ? ui.ballL : ui.ball}
+            setPos={(b) => setUI(land ? { ballL: b } : { ball: b })}
+            onTap={() => setMenu((m) => !m)}
+            open={menu}
+            uu={uu}
+          />
+        )}
+
         {menu && !editing && (
           <Menu
             ball={land ? ui.ballL : ui.ball}
+            anchoredRight={showRail}
             prefs={prefs}
             setPrefs={setPrefs}
+            layoutId={layout.id}
             layoutName={prefs.touchKeys === false ? '键位（已隐藏）' : layout.name}
+            quickPresets={quickPresets}
+            onQuickPreset={(id) => {
+              useLayout(id);
+              setMenu(false);
+            }}
             zoomed={zoomed}
             kbdOn={kbdOn}
+            rightMode={rightMode}
+            onToggleRightMode={() => setRightMode((v) => !v)}
             onKbd={() => (setKbdOn((v) => !v), setMenu(false))}
             onIme={openIme}
             onLayouts={() => (setPicker(true), setMenu(false))}
@@ -438,8 +600,17 @@ export function TouchLayer(props: TouchProps) {
           />
         )}
       </div>
+
+      {!editing && openFolder && (
+        <FolderOverlay
+          popup={openFolder}
+          onPick={(it) => fireFolderItem(it, eng.ctx)}
+          onClose={() => setOpenFolder(null)}
+        />
+      )}
+
       <div class="tl-cursor" ref={curRef}>
-        <PixCursor />
+        {uu ? <VecCursor /> : <PixCursor />}
       </div>
       <div class="tl-fx" ref={fxRef} />
       {kbdOn && !editing && (
@@ -452,9 +623,10 @@ export function TouchLayer(props: TouchProps) {
           custom={custom}
           active={layout.id}
           keysOn={prefs.touchKeys !== false}
+          mac={mac}
           onUse={useLayout}
           onEdit={edit}
-          onNew={() => edit({ id: 'u' + uid(), name: '我的键位 ' + (custom.length + 1), op: 0.8, els: [] })}
+          onNew={() => edit({ id: 'u' + uid(), name: '我的键位 ' + (custom.length + 1), op: 0.85, els: [] })}
           onRename={rename}
           onDelete={remove}
           onImport={importCode}
@@ -463,7 +635,7 @@ export function TouchLayer(props: TouchProps) {
           onClose={() => setPicker(false)}
         />
       )}
-      {editing && Ed && <Ed layout={editing} all={allLayouts(custom)} onSave={saveEdit} onExit={() => setEditing(null)} />}
+      {editing && Ed && <Ed layout={editing} all={allLayouts(custom)} uu={uu} showRail={showRail} onSave={saveEdit} onExit={() => setEditing(null)} />}
     </div>
   );
 }

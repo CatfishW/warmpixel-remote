@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // clip_linux.c — clipboard for native.h (Linux).
 //
 // Reading/writing goes through the standard tools (no clipboard-owner event loop of our

@@ -57,6 +57,7 @@ func installAndRestart(pkg, version string) error {
 		return err
 	}
 	if os.Getenv("WPR_CHILD") == "1" {
+		platformStop()
 		os.Exit(exitRestart)
 	}
 	cmd := exec.Command(exe, restartArgs()...)
@@ -64,6 +65,7 @@ func installAndRestart(pkg, version string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("重启失败: %v", err)
 	}
+	platformStop()
 	os.Exit(0)
 	return nil
 }

@@ -9,7 +9,9 @@ case "$distro" in 24.04) suffix=; flavor=;; 22.04) suffix=-ubuntu22.04; flavor=u
 scripts/prepare-web.sh
 scripts/build-runtime.sh linux-amd64
 run_docker() {
-  if [[ -n ${BUILD_HOST:-} ]]; then ssh "$BUILD_HOST" docker "$@"; else docker "$@"; fi
+  local cmd=(docker)
+  if [[ -n ${DOCKER_SUDO:-} ]]; then cmd=(sudo -n docker); fi
+  if [[ -n ${BUILD_HOST:-} ]]; then ssh "$BUILD_HOST" "${cmd[@]}" "$@"; else "${cmd[@]}" "$@"; fi
 }
 name="wpr-build-$(date +%s)-$$"
 run_docker create --platform linux/amd64 --name "$name" -e VERSION="$v" -e FLAVOR="$flavor" -e GOV="$(awk '/^go /{print $2}' go.mod)" \

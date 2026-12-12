@@ -21,6 +21,7 @@ for suffix in '' -ubuntu22.04; do
   cp "dist/linux/warmpixel-remote-$v-linux-amd64$suffix.tar.gz" "$files/warmpixel-remote-linux-amd64$suffix.tar.gz"
 done
 cp "dist/android/WarmpixelRemote-$v-release.apk" "$files/WarmpixelRemote.apk"
+COPYFILE_DISABLE=1 tar -czf "$files/web-bundle.tar.gz" -C web/dist .
 for pkg in "$files"/*; do [[ ! -f $pkg ]] || ln "$pkg" "$files/$v/"; done
 (cd "$files/$v" && shasum -a 256 * > ../SHA256SUMS)
 IFS=. read -r major minor patch <<< "$v"

@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // audio_linux.c — system audio capture for native.h (Linux).
 //
 // Records the default sink's monitor ("@DEFAULT_MONITOR@") through the PulseAudio

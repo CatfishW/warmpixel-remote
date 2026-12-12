@@ -10,7 +10,7 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
     SWIFT_OBJC_BRIDGING_HEADER: WarmpixelRemote/Runtime.h
-    OTHER_LDFLAGS: ["$(inherited)", "-lwarmpixel_runtime"]
+    OTHER_LDFLAGS: ["$(inherited)", "-lwarmpixel_runtime", "-lz"]
     LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(PROJECT_DIR)/lib/$(PLATFORM_NAME)"]
     CODE_SIGN_STYLE: Automatic
 targets:

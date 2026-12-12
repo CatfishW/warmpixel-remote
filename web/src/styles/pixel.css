@@ -44,6 +44,22 @@ img,
 canvas {
   image-rendering: pixelated;
 }
+canvas.remote-video-gl {
+  image-rendering: auto;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+.video-surface:not(.native-pixels) .video-canvas > canvas.remote-video-gl {
+  position: absolute;
+  inset: 0;
+}
+.native-pixels .video-canvas > video,
+.native-pixels .video-canvas > canvas.remote-video-gl {
+  grid-area: 1 / 1;
+}
 button,
 input,
 select,
@@ -893,6 +909,9 @@ input[type='range']::-moz-range-thumb {
   flex: none;
   shape-rendering: crispEdges;
 }
+.icon.vec {
+  shape-rendering: geometricPrecision;
+}
 /* sizes are whole multiples of the 16-cell grid where it matters (crisp at DPR 1/2/3) */
 .icon.sm {
   width: 16px;
@@ -964,4 +983,54 @@ input[type='range']::-moz-range-thumb {
   .connect-card .btn.wide, .modal .btn.wide { white-space: normal; overflow-wrap: anywhere; }
   .connect-card .seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; }
   .connect-card .seg > button { min-height: 44px; padding-inline: 4px; }
+}
+
+.mobile-switch.cols-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.mobile-switch.cols-3 > button {
+  padding-inline: 6px;
+  white-space: nowrap;
+}
+
+/* ---- mobile-target navigation pill (PC->Phone & Phone->Phone) */
+.mobile-nav-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(12px + var(--safe-b));
+  transform: translateX(-50%);
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 7px;
+  background: rgba(18, 16, 14, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 248, 232, 0.16);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  max-width: calc(100vw - 24px);
+}
+.mobile-nav-bar > button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: #f6eedc;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 8px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, transform 80ms ease;
+}
+.mobile-nav-bar > button:hover {
+  background: rgba(255, 248, 232, 0.14);
+}
+.mobile-nav-bar > button:active {
+  background: rgba(255, 248, 232, 0.24);
+  transform: scale(0.95);
 }

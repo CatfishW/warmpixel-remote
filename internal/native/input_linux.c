@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // input_linux.c — input injection for native.h (Linux).
 //
 // All wpr_* input calls only enqueue an event and return (sub-microsecond, any thread);

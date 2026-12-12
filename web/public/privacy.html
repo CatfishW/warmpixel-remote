@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Warmpixel Remote — Privacy Policy / 隐私政策</title>
+  <style>
+    :root { --bg:#f3ead8; --card:#faf4e8; --ink:#221c16; --dim:#6c6257; --line:#d6c9b2; --accent:#2f7d57; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#1b1814; --card:#25201b; --ink:#f3ead8; --dim:#b3a796; --line:#3d352c; --accent:#58b683; }
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:32px 18px 64px; background:var(--bg); color:var(--ink); font:15px/1.7 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif; }
+    main { max-width:780px; margin:0 auto; background:var(--card); border:2px solid var(--line); border-radius:12px; padding:32px 28px; box-shadow:0 6px 24px rgba(0,0,0,.06); }
+    h1 { margin:0 0 6px; font-size:26px; }
+    h2 { margin:28px 0 8px; font-size:18px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+    p, li { color:var(--ink); }
+    .meta { color:var(--dim); font-size:13px; margin-bottom:20px; }
+    a { color:var(--accent); }
+    hr { border:0; border-top:1px dashed var(--line); margin:32px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Warmpixel Remote Privacy Policy</h1>
+    <div class="meta">Effective Date: December 6, 2026 &middot; Contact: <a href="mailto:support@warmpix.com">support@warmpix.com</a></div>
+
+    <p>Warmpixel Remote is a cross-platform peer-to-peer (P2P) remote desktop application. We design our software to minimize data collection and protect your sessions with end-to-end encryption.</p>
+
+    <h2>1. Information We Process</h2>
+    <ul>
+      <li><strong>End-to-End Encrypted Sessions:</strong> Screen video, system audio, keyboard/mouse input, and clipboard data are transmitted directly between your devices over WebRTC (DTLS/SRTP) or relayed as encrypted packets when direct NAT traversal is unavailable. Our signaling and relay servers cannot decrypt your session contents.</li>
+      <li><strong>Optional Account Data:</strong> Creating an account is optional. If you sign in, we store your email address, hashed authentication credentials, and your synced device list (device IDs, names, OS labels, and encrypted pairing metadata) so your devices sync across platforms.</li>
+      <li><strong>Connection Diagnostics:</strong> Transient IP addresses and WebRTC ICE candidates are exchanged through signaling solely to establish P2P or TURN connections and are not sold or shared with third-party advertisers.</li>
+    </ul>
+
+    <h2>2. Device Permissions</h2>
+    <ul>
+      <li><strong>Local Network (iOS / macOS):</strong> Used exclusively to discover and establish ultra-low-latency direct P2P connections with your own computers and devices on the same Wi-Fi network.</li>
+      <li><strong>Microphone (Optional):</strong> Only used if you explicitly enable remote audio/voice features.</li>
+    </ul>
+
+    <h2>3. Tracking, Ads &amp; Third Parties</h2>
+    <p>Warmpixel Remote contains <strong>no third-party advertising SDKs</strong>, performs <strong>no cross-app tracking</strong>, and never sells your personal data.</p>
+
+    <h2>4. Data Retention &amp; Deletion</h2>
+    <p>You may remove saved devices or sign out inside the app at any time. To request permanent deletion of an optional account and all associated server records, email <a href="mailto:support@warmpix.com">support@warmpix.com</a> from your registered email address.</p>
+
+    <hr />
+
+    <h1>Warmpixel Remote 隐私政策</h1>
+    <div class="meta">生效日期：2026 年 12 月 6 日 &middot; 联系邮箱：<a href="mailto:support@warmpix.com">support@warmpix.com</a></div>
+
+    <p>Warmpixel Remote 是一款跨平台端到端加密（P2P）远程控制应用。我们坚持数据最小化原则，充分保护您的远程桌面内容与设备隐私。</p>
+
+    <h2>1. 我们处理的信息</h2>
+    <ul>
+      <li><strong>端到端加密远控数据：</strong>远程画面、音频、键鼠输入与剪贴板均通过 WebRTC（DTLS/SRTP）在您的设备间端到端加密传输；在复杂网络下使用中继节点时，中继服务器仅转发加密数据包，无法解密或查看任何画面与输入内容。</li>
+      <li><strong>可选账号与设备同步：</strong>无需登录账号即可通过 9 位设备代码与验证码使用远控。若您选择注册/登录账号，我们仅保存您的邮箱、鉴权凭证摘要及已绑定设备列表，用于在多端自动同步您的设备。</li>
+      <li><strong>网络建连信息：</strong>信令服务器仅在建连瞬间交换临时 IP 与 ICE 候选地址以完成 P2P 打洞，不用于广告或画像。</li>
+    </ul>
+
+    <h2>2. 系统权限说明</h2>
+    <ul>
+      <li><strong>本地网络权限：</strong>仅用于在同一 Wi-Fi 局域网内与您的电脑和移动设备建立超低延迟 P2P 直连。</li>
+      <li><strong>麦克风权限（可选）：</strong>仅在您主动开启远程语音功能时使用。</li>
+    </ul>
+
+    <h2>3. 零广告与零追踪</h2>
+    <p>本应用不包含任何第三方广告 SDK，不进行跨应用追踪，不出售任何用户数据。</p>
+
+    <h2>4. 数据删除与联系我们</h2>
+    <p>您可随时在应用内删除已保存设备或退出登录。如需永久注销账号及关联数据，请发送邮件至 <a href="mailto:support@warmpix.com">support@warmpix.com</a>。</p>
+  </main>
+</body>
+</html>

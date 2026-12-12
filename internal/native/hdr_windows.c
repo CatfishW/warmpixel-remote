@@ -18,8 +18,9 @@ struct wpr_hdr_pass {
 };
 
 // scRGB uses linear BT.709 primaries and 1.0 = 80 cd/m². Divide out the
-// monitor's Windows SDR-white setting. A continuously sloped shoulder leaves
-// room for specular highlights; scaling all channels together preserves hue.
+// monitor's Windows SDR-white setting so normal SDR desktop pixels (0.0..1.0)
+// pass through 1:1 with exact white (255/255), while true HDR highlights above
+// 1.0 roll off smoothly via a soft Reinhard shoulder without channel-clip hue shifts.
 static const char shader[] =
     "cbuffer Color : register(b0) { float invWhite; float3 padding; };\n"
     "Texture2D<float4> desktop : register(t0);\n"
@@ -30,9 +31,10 @@ static const char shader[] =
     "  float3 rgb = max(desktop.Load(int3(int2(pos.xy), 0)).rgb, 0) * "
     "invWhite;\n"
     "  float peak = max(rgb.r, max(rgb.g, rgb.b));\n"
-    "  if (peak > 0.75) {\n"
-    "    float above = peak - 0.75;\n"
-    "    rgb *= (0.75 + 0.25 * above / (above + 0.25)) / peak;\n"
+    "  if (peak > 1.0) {\n"
+    "    float above = peak - 1.0;\n"
+    "    float shoulder = above / (above + 1.5);\n"
+    "    rgb = lerp(rgb / peak, float3(1.0, 1.0, 1.0), shoulder);\n"
     "  }\n"
     "  float3 gamma = 1.055 * pow(rgb, 1.0/2.4) - 0.055;\n"
     "  return float4(saturate(lerp(rgb * 12.92, gamma, step(0.0031308, rgb))), "

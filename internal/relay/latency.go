@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,12 @@ type SystemRoutes struct {
 }
 
 func systemChoices(servers []webrtc.ICEServer, fast []int) []webrtc.ICEServer {
+	return choices(servers, fast, false)
+}
+
+// With a small registry, keep UDP alternatives even when they take longer to
+// allocate locally. The far peer may sit next to that relay.
+func choices(servers []webrtc.ICEServer, fast []int, keepUDP bool) []webrtc.ICEServer {
 	if len(fast) == 0 {
 		return servers
 	}
@@ -43,27 +50,34 @@ func systemChoices(servers []webrtc.ICEServer, fast []int) []webrtc.ICEServer {
 		}
 		var urls []string
 		for _, u := range s.URLs {
-			if strings.HasPrefix(u, "stun:") || strings.HasPrefix(u, "stuns:") {
+			if keepUDP && len(servers) <= 4 && strings.HasPrefix(u, "turn:") && !strings.Contains(u, "transport=tcp") {
+				urls = append(urls, u)
+			} else if strings.HasPrefix(u, "stun:") || strings.HasPrefix(u, "stuns:") {
 				urls = append(urls, u)
 			}
 		}
 		if len(urls) > 0 {
-			out = append(out, webrtc.ICEServer{URLs: urls})
+			s.URLs = urls
+			out = append(out, s)
 		}
 	}
 	return out
 }
 
-func (r *SystemRoutes) Select(ctx context.Context, servers []webrtc.ICEServer, fresh bool) []webrtc.ICEServer {
-	if len(servers) < 2 || len(servers) > 8 {
-		return servers
-	}
+func routeKey(servers []webrtc.ICEServer) string {
 	var key strings.Builder
 	for _, s := range servers {
 		key.WriteString(strings.Join(s.URLs, "\x00"))
 		key.WriteByte('\n')
 	}
-	k := key.String()
+	return key.String()
+}
+
+func (r *SystemRoutes) Select(ctx context.Context, servers []webrtc.ICEServer, fresh bool) []webrtc.ICEServer {
+	if len(servers) < 2 || len(servers) > 12 {
+		return servers
+	}
+	k := routeKey(servers)
 	r.mu.Lock()
 	if !fresh && r.key == k && time.Now().Before(r.until) {
 		cached := r.preferred
@@ -86,16 +100,31 @@ func (r *SystemRoutes) Select(ctx context.Context, servers []webrtc.ICEServer, f
 	defer cancel()
 	type result struct {
 		index int
+		score time.Duration
 		ok    bool
 	}
 	results := make(chan result, len(servers))
 	for i, server := range servers {
-		go func() {
-			results <- result{i, probe(check, []webrtc.ICEServer{server}) == nil}
-		}()
+		go func(idx int, srv webrtc.ICEServer) {
+			hasUDP := false
+			for _, u := range srv.URLs {
+				lu := strings.ToLower(u)
+				if strings.HasPrefix(lu, "turn:") && !strings.Contains(lu, "transport=tcp") {
+					hasUDP = true
+					break
+				}
+			}
+			rtt, _, err := probeDetail(check, []webrtc.ICEServer{srv})
+			score := rtt
+			if !hasUDP {
+				// Prefer UDP TURN over TCP-only TURN on close RTTs to avoid head-of-line blocking.
+				score += 12 * time.Millisecond
+			}
+			results <- result{index: idx, score: score, ok: err == nil}
+		}(i, server)
 	}
 	start := time.Now()
-	var near []int
+	var hits []result
 	var window <-chan time.Time
 	var timer *time.Timer
 collect:
@@ -105,20 +134,25 @@ collect:
 			if !hit.ok {
 				continue
 			}
-			near = append(near, hit.index)
-			if len(near) == 1 {
-				timer = time.NewTimer(min(140*time.Millisecond, max(50*time.Millisecond, time.Since(start)/2)))
+			hits = append(hits, hit)
+			if len(hits) == 1 {
+				// Give sibling regional nodes a fair window to reply so the true fastest node wins.
+				wait := min(260*time.Millisecond, max(100*time.Millisecond, time.Since(start)*3/2))
+				timer = time.NewTimer(wait)
 				defer timer.Stop()
 				window = timer.C
-			}
-			if len(near) == 2 {
-				break collect
 			}
 		case <-window:
 			break collect
 		case <-check.Done():
 			break collect
 		}
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].score < hits[j].score })
+	limit := min(3, len(hits))
+	near := make([]int, 0, limit)
+	for i := 0; i < limit; i++ {
+		near = append(near, hits[i].index)
 	}
 	r.mu.Lock()
 	pending.fast = near
@@ -127,10 +161,31 @@ collect:
 		if len(near) > 0 {
 			r.key = k
 			r.preferred = near
-			r.until = time.Now().Add(2 * time.Minute)
+			r.until = time.Now().Add(90 * time.Second)
 		}
 	}
 	close(pending.done)
 	r.mu.Unlock()
 	return systemChoices(servers, near)
+}
+
+// ForConnect uses a cached ranking without delaying direct ICE checks. Keep
+// every configured fallback on a cache miss, with one shared background probe.
+func (r *SystemRoutes) ForConnect(servers []webrtc.ICEServer) []webrtc.ICEServer {
+	if len(servers) < 2 || len(servers) > 12 {
+		return servers
+	}
+	k := routeKey(servers)
+	r.mu.Lock()
+	if r.key == k && time.Now().Before(r.until) {
+		cached := r.preferred
+		r.mu.Unlock()
+		return choices(servers, cached, true)
+	}
+	pending := r.pending != nil && r.pending.key == k
+	r.mu.Unlock()
+	if !pending {
+		go r.Select(context.Background(), servers, false)
+	}
+	return servers
 }

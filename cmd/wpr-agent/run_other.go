@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package main
 
@@ -12,3 +12,5 @@ func runMain(uiURL string, open bool) {
 	}
 	select {}
 }
+
+func platformShowUI() bool { return false }

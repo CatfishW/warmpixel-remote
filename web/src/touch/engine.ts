@@ -2,6 +2,7 @@
 // state (so a stick and a button can both hold W), relative-motion and wheel
 // accumulators that keep sub-pixel remainders, macros, turbo and haptics.
 import * as P from '../input/proto.ts';
+import { haptic } from '../native.ts';
 import type { Step } from './types.ts';
 
 /** The subset of RemoteSession the touch layer uses (the lab passes a mock). */
@@ -26,9 +27,7 @@ export class Keys {
 
   buzz(ms = 8) {
     if (!this.hapticOn()) return;
-    const ua = (navigator as any).userActivation;
-    if (ua && !ua.hasBeenActive) return; // Chrome blocks (and logs) vibrate before the first real tap
-    (navigator as any).vibrate?.(ms);
+    haptic(ms);
   }
 
   private raw(code: string, down: boolean, pos?: [number, number]) {

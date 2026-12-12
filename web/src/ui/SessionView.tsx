@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, useCallback } from 'preact/hooks';
-import { RemoteSession, platformName } from '../net/session.ts';
+import { RemoteSession, nativeRefreshHz, platformName, refreshDisplayHz } from '../net/session.ts';
 import { pictureRect } from '../net/video-geometry.ts';
-import { videoRequest } from '../net/video-settings.ts';
+import { canMatchHostResolution, isCellularNetwork, normalizeNativeRefreshHz, videoRequest } from '../net/video-settings.ts';
+import { CasRenderer, sharpenStrength } from '../net/cas-renderer.ts';
 import * as P from '../input/proto.ts';
 import { Icon } from './icons.tsx';
 import { toast } from './common.tsx';
 import { ViewPrefs, savePrefs, upsertDevice } from '../store.ts';
+import { haptic, nativeShell, nativeVideoAspect } from '../native.ts';
 import { DisplayPanel, KeysPanel, FilesPanel, TermPanel, ChatPanel, PowerPanel, MorePanel, StatsOverlay } from './panels.tsx';
 import { TouchLayer } from '../touch/TouchLayer.tsx';
 import { usePresence } from './fx/motion.ts';
@@ -22,9 +24,12 @@ type PanelId = 'display' | 'keys' | 'files' | 'term' | 'chat' | 'power' | 'more'
 
 const isMacClient = platformName() === 'macos';
 
-export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onReselect: () => void; s: RemoteSession; prefs: ViewPrefs; setPrefs: (p: ViewPrefs) => void; onLeave: () => void }) {
+export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onReselect: (region?: string) => void; s: RemoteSession; prefs: ViewPrefs; setPrefs: (p: ViewPrefs) => void; onLeave: () => void }) {
   const wrap = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const glCanvas = useRef<HTMLCanvasElement>(null);
+  const casRef = useRef<CasRenderer | null>(null);
+  const [casActive, setCasActive] = useState(false);
   const curImg = useRef<HTMLImageElement>(null);
   const [panel, setPanel] = useState<PanelId>(null);
   const [barVisible, setBarVisible] = useState(true);
@@ -35,8 +40,21 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const [hello, setHello] = useState<any>(s.hello);
   const viewing = s.viewOnly;
   const interactive = !!hello && !viewing;
+  const isMobileHost = hello?.host?.os === 'android' || !!hello?.caps?.mobileNav;
+  // When controlling another phone from a phone, default to direct touch and keep
+  // desktop key overlays hidden unless explicitly enabled inside this session.
+  const [mobileOverride, setMobileOverride] = useState<Partial<ViewPrefs>>({});
+  const effectivePrefs: ViewPrefs = isMobileHost
+    ? { ...prefs, touchMode: 'direct', touchKeys: false, touchRail: false, ...mobileOverride }
+    : prefs;
+  const sendMobileNav = (action: string) => {
+    if (prefs.touchHaptics !== false) haptic(10);
+    s.ctl({ t: 'mobile.nav', text: action });
+  };
   const [stats, setStats] = useState<any>({});
-  const [showStats, setShowStats] = useState(prefs.stats);
+  // Never auto-pop the performance diagnostic HUD; only open on explicit user toggle or Ctrl+Alt+F3.
+  const [showStats, setShowStats] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(() => !!document.fullscreenElement);
   const [privacy, setPrivacy] = useState(false);
   const [blockInput, setBlockInput] = useState(false);
   const touch = matchMedia('(pointer: coarse)').matches;
@@ -46,7 +64,26 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const hideTimer = useRef(0);
   const prefsAudioRef = useRef(prefs.audio);
   prefsAudioRef.current = prefs.audio;
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const isFullscreenRef = useRef(isFullscreen);
+  isFullscreenRef.current = isFullscreen;
+  const helloRef = useRef(hello);
+  helloRef.current = hello;
+  const panelRef = useRef(panel);
+  panelRef.current = panel;
+  const showStatsRef = useRef(showStats);
+  showStatsRef.current = showStats;
+  const barVisibleRef = useRef(barVisible);
+  barVisibleRef.current = barVisible;
+  const cursorVisRef = useRef<boolean | null>(null);
   const ensurePlayRef = useRef<(fromGesture?: boolean, rebind?: boolean) => void>(() => {});
+  const pushClipboardRef = useRef<() => Promise<void>>(async () => {});
+  const placeCursorRef = useRef<(x: number, y: number, visible?: boolean) => void>(() => {});
+  const videoTimerRef = useRef(0);
+  const pendingForceRef = useRef(false);
   const [shownPanel, panelLeaving] = usePresence(panel, 120); // keep the popover mounted while it folds away
 
   // Dismiss lingering mobile keyboard / scroll offset when entering a session.
@@ -67,6 +104,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   // ---- media (WebKit / iOS Safari / WeChat WKWebView / Android WebView safe)
   useEffect(() => {
     const v = video.current!;
+    s.attachVideoElement(v);
     v.defaultMuted = true;
     v.playsInline = true;
     v.setAttribute('playsinline', '');
@@ -222,6 +260,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     root?.addEventListener('pointerdown', onGestureUnlock, { capture: true, passive: true });
     return () => {
       disposed = true;
+      s.attachVideoElement(null);
       clearTimeout(firstFrameKick);
       document.removeEventListener('WeixinJSBridgeReady', onWxReady);
       s.removeEventListener('track', onTrack);
@@ -234,41 +273,85 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     };
   }, [s]);
 
-  // Lowest-latency render path: draw each frame as soon as it is decoded.
+  // Native video playback does not need a JS callback per frame. Sample a
+  // single presentation timestamp twice per second while the HUD is open.
   useEffect(() => {
     const v = video.current as any;
-    if (!v?.requestVideoFrameCallback) return;
-    let id = 0;
-    let n = 0;
-    const cb = (_now: number, meta: any) => {
-      if ((++n === 1 || n % 15 === 0) && meta.receiveTime && meta.expectedDisplayTime) {
-        (s.stats as any).recvToDisplayMs = Math.round((meta.expectedDisplayTime - meta.receiveTime) * 10) / 10;
+    if (!showStats || !v?.requestVideoFrameCallback) return;
+    let id = 0, timer = 0, disposed = false;
+    const sample = () => {
+      id = v.requestVideoFrameCallback((_now: number, meta: any) => {
+        if (disposed) return;
         if (meta.captureTime > 0 && meta.expectedDisplayTime >= meta.captureTime) {
-          (s.stats as any).captureToDisplayMs = Math.round(meta.expectedDisplayTime - meta.captureTime);
+          s.stats.captureToDisplayMs = Math.round(meta.expectedDisplayTime - meta.captureTime);
           s.captureSampleAt = performance.now();
         }
-      }
-      id = v.requestVideoFrameCallback(cb);
+        timer = window.setTimeout(sample, 500);
+      });
     };
-    id = v.requestVideoFrameCallback(cb);
-    return () => v.cancelVideoFrameCallback?.(id);
+    sample();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      v.cancelVideoFrameCallback?.(id);
+      delete s.stats.captureToDisplayMs;
+    };
+  }, [s, showStats]);
+
+  // Client GPU AMD FidelityFX CAS sharpening (driven strictly by rVFC; instant fallback to <video>).
+  useEffect(() => {
+    const v = video.current;
+    const c = glCanvas.current;
+    if (!v || !c) return;
+    const renderer = new CasRenderer(c, v, {
+      sharpness: sharpenStrength(prefs.sharpen),
+      scale: prefs.scale,
+      onActiveChange: (on) => setCasActive(on),
+    });
+    casRef.current = renderer;
+    return () => {
+      casRef.current = null;
+      renderer.dispose();
+    };
   }, [s]);
+
+  useEffect(() => {
+    casRef.current?.setSharpness(sharpenStrength(prefs.sharpen));
+  }, [prefs.sharpen]);
+
+  useEffect(() => {
+    casRef.current?.setScale(prefs.scale);
+  }, [prefs.scale]);
 
   // Pointer and touch coordinates use the same layout as the rendered picture.
   const measure = useCallback(() => {
     const v = video.current;
     if (!v) return;
+    if (v.videoWidth > 0 && v.videoHeight > 0 && !isFullscreen) {
+      nativeVideoAspect(v.videoWidth, v.videoHeight);
+    }
     if (prefs.scale === '1:1' && v.videoWidth) {
       const dpr = window.devicePixelRatio || 1;
       v.style.width = v.videoWidth / dpr + 'px';
       v.style.height = v.videoHeight / dpr + 'px';
     } else { v.style.width = '100%'; v.style.height = '100%'; }
+    const c = glCanvas.current;
+    if (c) {
+      c.style.width = v.style.width;
+      c.style.height = v.style.height;
+      c.style.transformOrigin = v.style.transformOrigin;
+      c.style.transform = v.style.transform;
+    }
+    casRef.current?.resize();
     geom.current = pictureRect(v.getBoundingClientRect(), v.videoWidth, v.videoHeight, prefs.scale);
-  }, [prefs.scale]);
+  }, [prefs.scale, isFullscreen]);
+  const measureRef = useRef(measure);
+  measureRef.current = measure;
   useEffect(() => {
     measure();
     const v = video.current!;
     v.addEventListener('resize', measure);
+    v.addEventListener('loadedmetadata', measure);
     const surface = v.parentElement?.parentElement;
     const observer = new ResizeObserver(measure);
     if (surface) observer.observe(surface);
@@ -276,79 +359,195 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     window.addEventListener('resize', measure);
     return () => {
       v.removeEventListener('resize', measure);
+      v.removeEventListener('loadedmetadata', measure);
       observer.disconnect();
       surface?.removeEventListener('scroll', measure);
       window.removeEventListener('resize', measure);
     };
   }, [measure]);
 
-  // Ask the host for a stream sized to this viewport.
-  const requestVideo = useCallback(() => {
-    const v = videoRequest(prefs, s.displayHz, innerWidth, innerHeight, devicePixelRatio, touch, viewing);
-    lastReq.current = [innerWidth, innerHeight];
-    s.setVideo(v, prefs.quality === 'auto', prefs.quality === 'text');
-
-  }, [s, prefs.quality, prefs.fps, prefs.maxKbps, prefs.cursor, touch, viewing]);
-
-  // Follow the window: resizing or entering full screen asks the host for a stream
-  // that matches the new size (debounced; only for real changes, since the host
-  // restarts capture to resize).
-  const lastReq = useRef<[number, number]>([0, 0]);
+  // Track both DOM fullscreen and macOS native traffic-light fullscreen.
   useEffect(() => {
-    if (touch) return;
-    let t = 0;
-    const onResize = () => {
-      clearTimeout(t);
-      t = window.setTimeout(() => {
-        if (!s.hello || prefs.quality === 'original' || prefs.quality === 'text') return;
-        const w = window.innerWidth, h = window.innerHeight;
-        const [lw, lh] = lastReq.current;
-        if (!lw || Math.abs(w - lw) / lw > 0.08 || Math.abs(h - lh) / lh > 0.08) requestVideo();
-      }, 450);
-    };
-    window.addEventListener('resize', onResize);
-    document.addEventListener('fullscreenchange', onResize);
+    const onDomFS = () => setIsFullscreen(!!document.fullscreenElement);
+    const onNativeFS = (e: Event) => setIsFullscreen(!!(e as CustomEvent).detail);
+    document.addEventListener('fullscreenchange', onDomFS);
+    window.addEventListener('wpr-native-fullscreen', onNativeFS);
     return () => {
-      clearTimeout(t);
-      window.removeEventListener('resize', onResize);
-      document.removeEventListener('fullscreenchange', onResize);
+      document.removeEventListener('fullscreenchange', onDomFS);
+      window.removeEventListener('wpr-native-fullscreen', onNativeFS);
     };
-  }, [requestVideo, prefs.quality]);
+  }, []);
+
+  // Ask the host for a stream sized to this viewport.
+  // Reads isFullscreen & s.hello via refs so fullscreen transitions never recreate listeners or fire mid-animation.
+  const requestVideo = useCallback(() => {
+    const liveHz = nativeRefreshHz();
+    if (liveHz > 0 && liveHz !== s.displayHz) s.displayHz = liveHz;
+    const p = prefsRef.current;
+    const h = s.hello ?? helloRef.current;
+    const v = videoRequest(p, s.displayHz, innerWidth, innerHeight, devicePixelRatio, touch, viewing, isCellularNetwork());
+    // Restrict matchRes on desktop browser tabs to fullscreen only; allow on fullscreen, touch, and native mobile shells.
+    const canMatchHost = canMatchHostResolution(isFullscreenRef.current, touch, nativeShell());
+    const wantMatchRes = !viewing && p.matchRes !== false && !!h?.caps?.matchRes && canMatchHost;
+    lastReq.current = [innerWidth, innerHeight, devicePixelRatio || 1];
+    s.setVideo({ ...v, matchRes: wantMatchRes }, p.quality === 'auto', p.quality === 'text');
+  }, [s, touch, viewing]);
+  const requestVideoRef = useRef(requestVideo);
+  requestVideoRef.current = requestVideo;
+
+  // Follow the window / touch orientation / monitor DPR / fullscreen changes: resizing, rotating,
+  // entering or exiting full screen, or moving between 1x/2x/3x displays re-negotiates stream
+  // resolution and refresh rate ONCE after settling (debounced to prevent capture restart storms).
+  const lastReq = useRef<[number, number, number]>([0, 0, 1]);
+  const scheduleVideoRef = useRef<(delayMs: number, force: boolean) => void>(() => {});
+  useEffect(() => {
+    let dprMql: MediaQueryList | null = null;
+    let disposed = false;
+
+    const probeAndRequest = (force = false) => {
+      if (disposed || !s.hello) return;
+      const p = prefsRef.current;
+      const h = s.hello ?? helloRef.current;
+      const canMatchHost = canMatchHostResolution(isFullscreenRef.current, touch, nativeShell());
+      const wantMatchRes = !viewing && p.matchRes !== false && !!h?.caps?.matchRes && canMatchHost;
+      if (!force && !wantMatchRes && (p.quality === 'original' || p.quality === 'text')) return;
+      const w = window.innerWidth, hPx = window.innerHeight, dpr = window.devicePixelRatio || 1;
+      const [lw, lh, ldpr] = lastReq.current;
+      const dprChanged = Math.abs(dpr - ldpr) > 0.01;
+      const rotated = lw > 0 && lh > 0 && (w > hPx) !== (lw > lh);
+      const sizeChanged = !lw || !lh
+        || Math.abs(w - lw) / lw > 0.08
+        || Math.abs(hPx - lh) / lh > (touch ? 0.2 : 0.08);
+      if (force || dprChanged || rotated || sizeChanged) {
+        void refreshDisplayHz().then((hz) => {
+          if (disposed) return;
+          if (hz > 0 && hz !== s.displayHz) s.displayHz = hz;
+          requestVideoRef.current();
+        });
+      }
+    };
+
+    const scheduleVideo = (delayMs: number, force: boolean) => {
+      if (force) pendingForceRef.current = true;
+      clearTimeout(videoTimerRef.current);
+      videoTimerRef.current = window.setTimeout(() => {
+        const shouldForce = pendingForceRef.current;
+        pendingForceRef.current = false;
+        probeAndRequest(shouldForce);
+      }, delayMs);
+    };
+    scheduleVideoRef.current = scheduleVideo;
+
+    const onResize = () => {
+      scheduleVideo(pendingForceRef.current ? 300 : touch ? 300 : 320, false);
+    };
+
+    const bindDpr = () => {
+      dprMql?.removeEventListener?.('change', onDprChange);
+      if (typeof window.matchMedia !== 'function') return;
+      dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dprMql.addEventListener?.('change', onDprChange);
+    };
+
+    const onDprChange = () => {
+      bindDpr();
+      measureRef.current();
+      scheduleVideo(180, true);
+    };
+
+    bindDpr();
+    // Native shells (e.g. Android session(true) high-Hz switch) may update __wprRefreshHz after mount.
+    // Always re-run requestVideo when a valid Hz arrives (RemoteSession.onNativeHz may have already
+    // updated s.displayHz before this listener runs; sendVideo() deduplicates identical payloads).
+    const hzCheck = window.setTimeout(() => {
+      void refreshDisplayHz().then((hz) => {
+        if (!disposed && hz > 0) {
+          s.displayHz = hz;
+          if (s.hello) requestVideoRef.current();
+        }
+      });
+    }, 250);
+
+    const onRefreshHz = (e: Event) => {
+      const directHz = normalizeNativeRefreshHz((e as CustomEvent).detail) || nativeRefreshHz();
+      if (directHz > 0) {
+        if (!disposed) {
+          s.displayHz = directHz;
+          if (s.hello) requestVideoRef.current();
+        }
+        return;
+      }
+      void refreshDisplayHz().then((hz) => {
+        if (!disposed && hz > 0) {
+          s.displayHz = hz;
+          if (s.hello) requestVideoRef.current();
+        }
+      });
+    };
+
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    window.addEventListener('wpr-refresh-hz', onRefreshHz);
+    window.screen?.orientation?.addEventListener?.('change', onResize);
+    return () => {
+      disposed = true;
+      clearTimeout(videoTimerRef.current);
+      pendingForceRef.current = false;
+      clearTimeout(hzCheck);
+      dprMql?.removeEventListener?.('change', onDprChange);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+      window.removeEventListener('wpr-refresh-hz', onRefreshHz);
+      window.screen?.orientation?.removeEventListener?.('change', onResize);
+    };
+  }, [s, touch, viewing]);
+
+  // Debounce fullscreen enter/exit by ~300 ms so macOS window_darwin.m finishes its
+  // enter/exit animation & aspect-fit resize and negotiates ONCE instead of 3x in 2 s.
+  const prevFullscreenRef = useRef(isFullscreen);
+  useEffect(() => {
+    if (prevFullscreenRef.current === isFullscreen) return;
+    prevFullscreenRef.current = isFullscreen;
+    if (s.hello) scheduleVideoRef.current(300, true);
+  }, [isFullscreen, s]);
 
   useEffect(() => {
     if (hello?.host) upsertDevice({ id: s.hostId, name: hello.host.name, os: hello.host.os, version: hello.host.ver });
   }, [hello, s.hostId]);
 
-  // ---- control messages
+  // ---- control messages (bound once per session; uses refs so prefs/fullscreen/pointer-lock never re-subscribe)
   useEffect(() => {
     const on = (t: string, f: (m: any) => void) => {
       const h = (e: any) => f(e.detail);
       s.addEventListener(t, h);
       return () => s.removeEventListener(t, h);
     };
+    const setCursorShape = (m: any) => {
+      cursor.current = { w: m.w, h: m.h, hx: m.hx, hy: m.hy, scale: m.scale || 1, url: 'data:image/png;base64,' + m.png };
+      const img = curImg.current;
+      if (img) {
+        img.src = cursor.current.url;
+        img.style.width = m.w / (m.scale || 1) + 'px';
+        img.style.height = m.h / (m.scale || 1) + 'px';
+      }
+    };
+    // The initial shape can arrive before the session view mounts.
+    if (s.cursorShape) setCursorShape(s.cursorShape);
     const offs = [
       on('hello', (m) => {
         setHello(m);
-        requestVideo();
-        if (prefs.clipboard) pushClipboard();
+        requestVideoRef.current();
+        if (prefsRef.current.clipboard) void pushClipboardRef.current();
       }),
-      on('cursor', (m) => {
-        cursor.current = { w: m.w, h: m.h, hx: m.hx, hy: m.hy, scale: m.scale || 1, url: 'data:image/png;base64,' + m.png };
-        const img = curImg.current;
-        if (img) {
-          img.src = cursor.current.url;
-          img.style.width = m.w / (m.scale || 1) + 'px';
-          img.style.height = m.h / (m.scale || 1) + 'px';
-        }
-      }),
+      on('cursor', setCursorShape),
       on('curpos', (p) => {
         // host-side cursor motion (e.g. the app moved it) — follow when we are idle
         if (performance.now() - lastLocalMove.current < 300) return;
         const g = geom.current;
-        placeCursor(g.x + p.x * g.w, g.y + p.y * g.h, p.visible && p.inside);
+        placeCursorRef.current(g.x + p.x * g.w, g.y + p.y * g.h, p.visible && p.inside);
       }),
       on('clip', (m) => {
-        if (s.viewOnly || !prefs.clipboard) return;
+        if (s.viewOnly || !prefsRef.current.clipboard) return;
         if (m.text != null) {
           lastClip.current = m.text;
           navigator.clipboard?.writeText(m.text).catch(() => {});
@@ -357,7 +556,9 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
           navigator.clipboard?.write?.([new ClipboardItem({ 'image/png': blob })]).catch(() => {});
         }
       }),
-      on('stats', (st) => setStats({ ...st })),
+      on('stats', (st) => {
+        if (showStatsRef.current || panelRef.current === 'display') setStats({ ...st });
+      }),
       on('notice', (m) => toast(m.text)),
       on('chat', (m) => toast('对方：' + m.text)),
       on('paired', (m) => {
@@ -376,14 +577,28 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     ];
     if (s.hello) {
       setHello(s.hello);
-      requestVideo();
+      requestVideoRef.current();
     }
     return () => offs.forEach((f) => f());
-  }, [s, requestVideo]);
+  }, [s]);
 
   useEffect(() => {
-    if (hello) requestVideo();
-  }, [requestVideo]);
+    if (showStats || panel === 'display') setStats({ ...s.stats });
+  }, [s, showStats, panel]);
+
+  // Apply explicit user video preference changes promptly (skipping initial mount already handled by hello).
+  const videoPrefsInit = useRef(false);
+  useEffect(() => {
+    if (!videoPrefsInit.current) {
+      videoPrefsInit.current = true;
+      return;
+    }
+    if (!s.hello) return;
+    clearTimeout(videoTimerRef.current);
+    pendingForceRef.current = false;
+    s.resetAdaptation();
+    requestVideoRef.current();
+  }, [s, prefs.quality, prefs.motionClarity, prefs.fps, prefs.maxKbps, prefs.cursor, prefs.matchRes]);
 
   // ---- clipboard (controller -> host): push when we regain focus
   const lastClip = useRef('');
@@ -397,6 +612,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       }
     } catch {}
   }, [s, prefs.clipboard]);
+  pushClipboardRef.current = pushClipboard;
   useEffect(() => {
     const f = () => pushClipboard();
     const resume = () => {
@@ -410,18 +626,29 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     return () => { window.removeEventListener('focus', f); document.removeEventListener('visibilitychange', resume); };
   }, [pushClipboard, s]);
 
+  useEffect(() => {
+    cursorVisRef.current = null;
+    if (curImg.current) curImg.current.style.display = 'none';
+    if (wrap.current) wrap.current.style.cursor = 'default';
+  }, [s, prefs.cursor, locked]);
+
   // ---- local cursor
   const placeCursor = (x: number, y: number, visible = true) => {
     const img = curImg.current;
     if (!img) return;
     const c = cursor.current;
-    if (!visible || !c.url || prefs.cursor === 'embed' || locked || touch) {
-      img.style.display = 'none';
-      return;
+    const show = visible && !!c.url && img.complete && img.naturalWidth > 0 && prefsRef.current.cursor !== 'embed' && !lockedRef.current && !touch;
+    if (cursorVisRef.current !== show) {
+      cursorVisRef.current = show;
+      if (wrap.current) wrap.current.style.cursor = show ? 'none' : 'default';
+      img.style.display = show ? 'block' : 'none';
     }
-    img.style.display = 'block';
+    if (!show) return;
     img.style.transform = `translate3d(${x - c.hx / c.scale}px, ${y - c.hy / c.scale}px, 0)`;
   };
+  placeCursorRef.current = placeCursor;
+
+  const heldButtons = useRef(new Set<number>());
 
   // ---- desktop mouse / keyboard
   useEffect(() => {
@@ -457,13 +684,15 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       if (isUI(e.target)) return;
       e.preventDefault();
       el.focus();
-      if (panel) setPanel(null);
+      if (panelRef.current) setPanel(null);
       const p = norm(e);
       if (!p && !document.pointerLockElement) return;
+      heldButtons.current.add(e.button);
       s.input(P.button(P.domButton(e.button), true, document.pointerLockElement ? undefined : p!));
     };
     const up = (e: PointerEvent) => {
-      if (isUI(e.target) && !document.pointerLockElement) return;
+      // Finish a remote drag even when it ends over the local toolbar.
+      if (!heldButtons.current.delete(e.button)) return;
       const p = norm(e);
       s.input(P.button(P.domButton(e.button), false, document.pointerLockElement || !p ? undefined : p));
     };
@@ -475,8 +704,9 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     };
     const ctx = (e: Event) => !isUI(e.target) && e.preventDefault();
     const swap = (code: string) => {
-      const hostWin = hello?.host?.os && hello.host.os !== 'darwin';
-      if (!(prefs.macToWin && isMacClient && hostWin)) return code;
+      const h = helloRef.current;
+      const hostWin = h?.host?.os && h.host.os !== 'darwin';
+      if (!(prefsRef.current.macToWin && isMacClient && hostWin)) return code;
       return ({ MetaLeft: 'ControlLeft', MetaRight: 'ControlRight', ControlLeft: 'MetaLeft', ControlRight: 'MetaRight' } as any)[code] || code;
     };
     const kd = (e: KeyboardEvent) => {
@@ -486,7 +716,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
         e.preventDefault();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyV') pushClipboard();
+      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyV') void pushClipboardRef.current();
       const b = P.key(swap(e.code), true);
       if (b) {
         e.preventDefault();
@@ -503,7 +733,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       // macOS swallows keyup for other keys while Cmd is held
       if (isMacClient && (e.code === 'MetaLeft' || e.code === 'MetaRight')) s.input(P.releaseAll());
     };
-    const blur = () => s.input(P.releaseAll());
+    const blur = () => { heldButtons.current.clear(); s.input(P.releaseAll()); };
     const lockChange = () => setLocked(!!document.pointerLockElement);
     el.addEventListener(evName as any, move as any);
     el.addEventListener('pointerdown', down);
@@ -512,6 +742,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     el.addEventListener('contextmenu', ctx);
     window.addEventListener('keydown', kd);
     window.addEventListener('keyup', ku);
+    window.addEventListener('pointercancel', blur);
     window.addEventListener('blur', blur);
     document.addEventListener('pointerlockchange', lockChange);
     return () => {
@@ -522,20 +753,21 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
       el.removeEventListener('contextmenu', ctx);
       window.removeEventListener('keydown', kd);
       window.removeEventListener('keyup', ku);
+      window.removeEventListener('pointercancel', blur);
       window.removeEventListener('blur', blur);
       document.removeEventListener('pointerlockchange', lockChange);
     };
-  }, [s, panel, prefs, hello, locked, interactive]);
+  }, [s, touch, interactive]);
 
   const revealBar = (y: number) => {
     if (y < 14) {
-      setBarVisible(true);
+      if (!barVisibleRef.current) setBarVisible(true);
       clearTimeout(hideTimer.current);
       hideTimer.current = window.setTimeout(() => setBarVisible(false), 3000);
     }
   };
   useEffect(() => {
-    hideTimer.current = window.setTimeout(() => setBarVisible(false), 4000);
+    hideTimer.current = window.setTimeout(() => setBarVisible(false), 1800);
     return () => clearTimeout(hideTimer.current);
   }, []);
 
@@ -564,6 +796,9 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     toast('游戏鼠标已开启 · 按 Esc 退出');
   };
   const updPrefs = (k: Partial<ViewPrefs>) => {
+    if (isMobileHost && (k.touchMode !== undefined || k.touchKeys !== undefined || k.touchRail !== undefined)) {
+      setMobileOverride((prev) => ({ ...prev, ...k }));
+    }
     const n = { ...prefs, ...k };
     setPrefs(n);
     savePrefs(n);
@@ -582,7 +817,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
   const slots: { id: PanelId | 'full' | 'game' | 'leave' | 'sep'; icon: string; label: string; hidden?: boolean }[] = [
     { id: 'display', icon: 'monitor', label: '画面与画质' },
     { id: 'keys', icon: 'keyboard', label: '快捷键 / 输入文字', hidden: !interactive },
-    { id: 'game', icon: 'mouse', label: locked ? '退出游戏鼠标 (Esc)' : '游戏鼠标', hidden: touch || !interactive },
+    { id: 'game', icon: 'mouse', label: locked ? '退出游戏鼠标 (Esc)' : '游戏鼠标', hidden: touch || !interactive || isMobileHost },
     { id: 'sep', icon: '', label: '' },
     { id: 'files', icon: 'folder', label: '文件传输', hidden: !interactive || !hello?.caps?.files },
     { id: 'term', icon: 'terminal', label: '远程终端', hidden: !interactive || !hello?.caps?.terminal },
@@ -600,18 +835,33 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
     setPanel(panel === id ? null : (id as PanelId));
   };
 
+  const brightnessFilter = prefs.brightness !== 100 ? `brightness(${Math.max(50, Math.min(120, prefs.brightness || 100))}%)` : undefined;
+
   return (
-    <div class="session" onPointerMove={viewing ? e => revealBar(e.clientY) : undefined} ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', cursor: !interactive || touch || prefs.cursor === 'embed' ? 'default' : 'none', touchAction: viewing ? 'auto' : 'none' }}>
+    <div class="session" onPointerMove={viewing ? e => revealBar(e.clientY) : undefined} ref={wrap} tabIndex={0} style={{ position: 'fixed', inset: 0, background: '#000', outline: 'none', touchAction: viewing ? 'auto' : 'none' }}>
       <div class={`video-surface ${prefs.scale === '1:1' ? 'native-pixels' : ''}`}><div class="video-canvas">
         <video ref={video} muted playsInline autoPlay disablePictureInPicture
           {...({ 'webkit-playsinline': 'true', 'x5-playsinline': 'true', 'x5-video-player-type': 'h5-page', 'x5-video-player-fullscreen': 'false' } as any)}
           style={{ objectFit: prefs.scale === 'cover' ? 'cover' : prefs.scale === 'stretch' ? 'fill' : 'contain',
-            filter: prefs.brightness !== 100 ? `brightness(${Math.max(50, Math.min(120, prefs.brightness || 100))}%)` : undefined }} />
+            filter: casActive ? undefined : brightnessFilter,
+            clipPath: casActive ? 'inset(0 calc(100% - 1px) calc(100% - 1px) 0)' : undefined }} />
+        <canvas ref={glCanvas} class="remote-video-gl" aria-hidden="true"
+          style={{ display: casActive ? 'block' : 'none', background: '#000', filter: casActive ? brightnessFilter : undefined }} />
       </div></div>
-      {viewing && <span class="watch-badge" role="status"><Icon name="eye" size="sm" /> 只观看</span>}
+      {!hello && <span class="watch-badge" role="status">正在确认连接权限…</span>}
+      {hello && viewing && <span class="watch-badge" role="status"><Icon name="eye" size="sm" /> 只观看</span>}
       <img ref={curImg} alt="" style={{ position: 'fixed', left: 0, top: 0, display: 'none', pointerEvents: 'none', zIndex: 5, willChange: 'transform' }} />
-      {touch && interactive && <TouchLayer pictureReset={pictureReset} onFit={fitPicture} s={s} geom={geom} prefs={prefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
-      {showStats && <StatsOverlay s={s} stats={stats} hello={hello} />}
+      {touch && interactive && <TouchLayer pictureReset={pictureReset} onFit={fitPicture} s={s} geom={geom} prefs={effectivePrefs} setPrefs={updPrefs} openPanel={(p) => setPanel(p as PanelId)} video={video} remeasure={measure} />}
+      {interactive && isMobileHost && (
+        <div class="ui-layer mobile-nav-bar" role="toolbar" aria-label="手机导航">
+          <button type="button" title="返回" onClick={() => sendMobileNav('back')}>◁ 返回</button>
+          <button type="button" title="主页" onClick={() => sendMobileNav('home')}>○ 主页</button>
+          <button type="button" title="多任务" onClick={() => sendMobileNav('recents')}>□ 任务</button>
+          <button type="button" title="下拉通知栏" onClick={() => sendMobileNav('notifications')}>通知</button>
+          <button type="button" title="锁屏" onClick={() => sendMobileNav('lock')}>锁屏</button>
+        </div>
+      )}
+      {showStats && <StatsOverlay s={s} stats={stats} hello={hello} onSettings={() => setPanel("display")} onClose={() => setShowStats(false)} />}
       {needPlay && (
         <div class="ui-layer" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none', zIndex: 35 }}>
           <button class="btn primary lg attn" style={{ pointerEvents: 'auto' }} onClick={() => ensurePlayRef.current(true, false)}>
@@ -655,7 +905,7 @@ export function SessionView({ s, prefs, setPrefs, onLeave, onReselect }: { onRes
                 <span key={'sep' + i} class="sep" />
               ) : (
                 <button key={x.id} class={`${panel === x.id || (x.id === 'game' && locked) ? 'on' : ''} ${x.id === 'leave' ? 'leave' : ''}`} data-tip={x.label} aria-label={x.label} aria-pressed={panel === x.id} onClick={() => click(x.id as any)}>
-                  <Icon name={x.icon} />
+                  <Icon variant="vector" name={x.icon} />
                 </button>
               ),
             )}

@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 package native
 
 // Linux (X11) build of the native layer: native_linux.c, video_linux.c, input_linux.c,

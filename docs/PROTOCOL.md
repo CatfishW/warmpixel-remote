@@ -19,7 +19,7 @@
 ## 2. 会话握手（body 内容，经服务器透传）
 
 ```
-ctl  → host  knock   {s, name, os, auth:[{kind, y}], caps:{codecs, w, h, fps, touch, kbps, view}}
+ctl  → host  knock   {s, name, os, auth:[{kind, y}], caps:{codecs, w, h, fps, touch, kbps, view, motion?, relayId?}}
 host → ctl   pake    {s, auth:[{kind, y, tag}]}      # 或 wait（需本机同意）/ deny {reason}
 ctl  → host  confirm {s, kind, tag}
 host → ctl   offer   {s, sdp, mac}                   # mac = HMAC(ISK, "fp|host|"+DTLS指纹)
@@ -60,9 +60,9 @@ PAKE 细节见 `internal/pake/pake.go` 文件头（Go 与 Rust 实现使用共�
 ```
 
 ### ctl 消息
-被控端 → 主控端：`hello {host, displays, caps, auth}`、`vstate {v}`、`hstats {fps, kbps, target, bwe, encMs, hostMs, sendMs, queueDrops}`、`cursor {png, w, h, hx, hy, scale}`、`clip {text|png}`、`pong`、`notice`、`chat`、`paired {id, secret}`、`privacy/block {on, ok}`、`fs.*`、`term.*`、`bye`。
+被控端 → 主控端：`hello {host, displays, caps, auth}`、`vstate {v}`、`hstats {fps, kbps, target, bwe, rawBwe, encMs, hostMs, sendMs, queueDrops, motionFps?, queueMs?, baseRtt?}`、`cursor {png, w, h, hx, hy, scale}`、`clip {text|png}`、`pong`、`notice`、`chat`、`paired {id, secret}`、`privacy/block {on, ok}`、`fs.*`、`term.*`、`bye`。
 
-主控端 → 被控端：`video {v:{display, w, h, fps, maxKbps, kbps, cursor}}`、`kf`、`audio {on}`、`clip`、`privacy {on}`、`block {on}`、`power {action}`、`chat {text}`、`pair {name}`、`ping {t0}`、`fs.list/get/put/cancel/mkdir/delete`、`term.open/size/close`、`bye`。
+主控端 → 被控端：`video {v:{display, w, h, fps, maxKbps, kbps, cursor, motion?}}`、`kf`、`audio {on}`、`clip`、`privacy {on}`、`block {on}`、`power {action}`、`chat {text}`、`pair {name}`、`ping {t0}`、`fs.list/get/put/cancel/mkdir/delete`、`term.open/size/close`、`bye`。
 
 ## 5. 账号与端到端加密同步
 
@@ -96,3 +96,9 @@ access = HMAC(master, "host-access")  → 登录同账号的被控端接受它�
 主控请求只观看时设置 `caps.view` 和 `caps.viewAuth`，并在既有 PAKE 的通道标识后追加 `|view`。主控在加密通道内检查 `hello.caps.enforcedView` 和 `viewOnly`。常规控制继续使用原有通道标识。被控端也可以在本机策略或同意提示中收紧最终权限。
 
 观看时允许的控制消息为 `ping`、`video`、`audio`、`kf`、`recover-video`、`delivery` 和 `bye`。这些会话不接收输入、文件或终端数据。可选的 `delivery` 报告 RTT 和中继标志，仅用于本次视频传输节奏。`hstats.sourceUpdates` 是源端实际变化数，`encodedFrames` 包括缓存画面的重新编码。`colorMode` 报告采集端实际使用的色彩转换路径。
+
+## 0.5.14 兼容字段
+
+- `caps.motion` 和 `video.v.motion` 选择动态清晰。桌面端按每秒编码统计调节编码器并用 `hstats.motionFps` 报告当前上限，`vstate.fps` 保留请求经屏幕和硬件限制后的上限。未返回 `motionFps` 时，主控使用相同的 Wasm 策略按需发送帧率请求。两侧不重复执行该策略。
+- `hstats.queueMs` 是当前路径相对基准 `baseRtt` 的往返延迟增量，单位均为毫秒。切换 ICE 候选对时重置基准。`rawBwe` 是原始带宽估计，`target` 是编码目标，`kbps` 是上一秒实际发送量。
+- `caps.relayId` 仅标识系统注册表中的节点。双方独立使用本机信令服务签发的临时凭据。主控手动选线时启用 relay-only，桌面被控端仅筛选已知系统 TURN，保留 STUN，忽略未知 ID。私有节点和传输策略优先。

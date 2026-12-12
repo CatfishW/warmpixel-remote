@@ -30,9 +30,10 @@ type TurnConfig struct {
 	MaxPort  uint16
 	Secret   string
 	Realm    string
+	TCPOnly  bool // listen on TCP only (for residential routers with TCP-only forwarding)
 }
 
-// StartTURN runs an embedded TURN server (UDP + TCP) using REST credentials.
+// StartTURN runs an embedded TURN server (UDP + TCP, or TCP-only) using REST credentials.
 func StartTURN(c TurnConfig) (*turn.Server, error) {
 	ip := net.ParseIP(c.PublicIP)
 	if ip == nil {
@@ -41,17 +42,23 @@ func StartTURN(c TurnConfig) (*turn.Server, error) {
 	if len(c.Secret) < 16 || c.MinPort == 0 || c.MaxPort < c.MinPort || c.MaxPort == 65535 {
 		return nil, fmt.Errorf("turn: invalid shared secret or port range")
 	}
-	udp, err := net.ListenPacket("udp4", c.Listen)
-	if err != nil {
-		return nil, err
-	}
-	if uc, ok := udp.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(8 << 20)
-		_ = uc.SetWriteBuffer(8 << 20)
+	var udp net.PacketConn
+	var err error
+	if !c.TCPOnly {
+		udp, err = net.ListenPacket("udp4", c.Listen)
+		if err != nil {
+			return nil, err
+		}
+		if uc, ok := udp.(*net.UDPConn); ok {
+			_ = uc.SetReadBuffer(16 << 20)
+			_ = uc.SetWriteBuffer(16 << 20)
+		}
 	}
 	tcp, err := net.Listen("tcp4", c.Listen)
 	if err != nil {
-		udp.Close()
+		if udp != nil {
+			udp.Close()
+		}
 		return nil, err
 	}
 	gen := func() turn.RelayAddressGenerator {
@@ -65,21 +72,31 @@ func StartTURN(c TurnConfig) (*turn.Server, error) {
 	}
 	q := &relayQuota{slots: make(map[string]allocationSlot), limit: min(160, int(c.MaxPort)-int(c.MinPort)+1)}
 	permission := func(_ net.Addr, peer net.IP) bool { return publicRelayPeer(peer) }
-	input := &turnIngress{udp, newSourceLimits(80, 160), rate.NewLimiter(3000, 6000)}
 	listener := &turnListener{Listener: tcp, perIP: make(map[string]int)}
-	s, err := turn.NewServer(turn.ServerConfig{
-		Realm:        realm,
-		QuotaHandler: q.admit, EventHandler: turn.EventHandler{OnAllocationCreated: q.created, OnAllocationDeleted: q.deleted},
-		AuthHandler:       turn.LongTermTURNRESTAuthHandler(c.Secret, lf.NewLogger("turn")),
-		LoggerFactory:     lf,
-		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: input, RelayAddressGenerator: gen(), PermissionHandler: permission}},
-		ListenerConfigs:   []turn.ListenerConfig{{Listener: listener, RelayAddressGenerator: gen(), PermissionHandler: permission}},
-	})
+	cfg := turn.ServerConfig{
+		Realm:           realm,
+		QuotaHandler:    q.admit,
+		EventHandler:    turn.EventHandler{OnAllocationCreated: q.created, OnAllocationDeleted: q.deleted},
+		AuthHandler:     turn.LongTermTURNRESTAuthHandler(c.Secret, lf.NewLogger("turn")),
+		LoggerFactory:   lf,
+		ListenerConfigs: []turn.ListenerConfig{{Listener: listener, RelayAddressGenerator: gen(), PermissionHandler: permission}},
+	}
+	if udp != nil {
+		input := &turnIngress{udp, newSourceLimits(80, 160), rate.NewLimiter(3000, 6000)}
+		cfg.PacketConnConfigs = []turn.PacketConnConfig{{PacketConn: input, RelayAddressGenerator: gen(), PermissionHandler: permission}}
+	}
+	s, err := turn.NewServer(cfg)
 	if err != nil {
-		udp.Close()
+		if udp != nil {
+			udp.Close()
+		}
 		tcp.Close()
 		return nil, err
 	}
-	log.Printf("turn: listening %s (udp+tcp), relay %s ports %d-%d", c.Listen, c.PublicIP, c.MinPort, c.MaxPort)
+	proto := "udp+tcp"
+	if c.TCPOnly {
+		proto = "tcp-only"
+	}
+	log.Printf("turn: listening %s (%s), relay %s ports %d-%d", c.Listen, proto, c.PublicIP, c.MinPort, c.MaxPort)
 	return s, nil
 }

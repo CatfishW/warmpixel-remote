@@ -100,6 +100,7 @@ var platforms = map[string]string{
 	"warmpixel-remote-linux-amd64.tar.gz":             "linux-amd64",
 	"warmpixel-remote-linux-amd64-ubuntu22.04.tar.gz": "linux-amd64-ubuntu22.04",
 	"WarmpixelRemote.apk":                             "android",
+	"web-bundle.tar.gz":                               "web",
 }
 
 type file struct {

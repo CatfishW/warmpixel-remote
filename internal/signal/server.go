@@ -30,6 +30,8 @@ type Relay struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
 	TCP  bool   `json:"tcp"`
+	// NoUDP omits STUN and UDP TURN URLs for nodes whose router only forwards TCP.
+	NoUDP bool `json:"noUdp,omitempty"`
 	// TLSPort, when set, adds a turns: URL (TURN over TLS) for networks that only allow 443-ish traffic.
 	TLSPort int    `json:"tlsPort,omitempty"`
 	Region  string `json:"region"` // "cn" or "global" — used by clients as a hint only
@@ -412,14 +414,19 @@ func (h *Hub) iceFor(user string) []ICEServer {
 	out := []ICEServer{} // never null: clients iterate it
 	for _, r := range h.cfg.Relays {
 		u, pw := TurnCredentials(h.cfg.TurnSecret, user, h.cfg.CredTTL)
-		urls := []string{"turn:" + hostPort(r.Host, r.Port) + "?transport=udp"}
-		if r.TCP {
+		var urls []string
+		if !r.NoUDP {
+			urls = append(urls, "stun:"+hostPort(r.Host, r.Port), "turn:"+hostPort(r.Host, r.Port)+"?transport=udp")
+		}
+		if r.TCP || r.NoUDP {
 			urls = append(urls, "turn:"+hostPort(r.Host, r.Port)+"?transport=tcp")
 		}
 		if r.TLSPort > 0 {
 			urls = append(urls, "turns:"+hostPort(r.Host, r.TLSPort)+"?transport=tcp")
 		}
-		out = append(out, ICEServer{URLs: append([]string{"stun:" + hostPort(r.Host, r.Port)}, urls...), Username: u, Credential: pw, Relay: r.ID})
+		if len(urls) > 0 {
+			out = append(out, ICEServer{URLs: urls, Username: u, Credential: pw, Relay: r.ID})
+		}
 	}
 	return out
 }

@@ -183,10 +183,10 @@ export async function logout() {
   await tellHost(null);
 }
 
-/** Desktop app: sign this host in too, so it lists itself and trusts the account. */
-async function tellHost(a: Account | null) {
-  if (!sessionStorage.getItem('wpr.local')) return;
-  const { api } = await import('../local.ts');
+/** Local host (desktop or mobile host): sign this host in too, so it lists itself and trusts the account. */
+export async function tellHost(a: Account | null) {
+  const { api, isLocal } = await import('../local.ts');
+  if (!isLocal()) return;
   await api('account', a ? { user: a.user, token: a.token, access: a.access } : { logout: true }).catch(() => {});
 }
 

@@ -319,16 +319,18 @@ function Lab() {
           remeasure={measure}
         />
       )}
-      {/* stand-in for the session dock (z 41) so overlaps show up in the lab */}
-      <div class="ui-layer" style={{ position: 'fixed', left: '50%', top: 10, transform: 'translateX(-50%)', zIndex: 41 }}>
-        <div class="dock">
-          {['monitor', 'keyboard', 'chat', 'shield', 'chart', 'full', 'exit'].map((i) => (
-            <button key={i} onClick={() => mock.note('dock ' + i)}>
-              <Icon name={i} />
-            </button>
-          ))}
+      {/* stand-in for the session dock (z 41) when unfolded */}
+      {!prefs.dockHidden && !q.has('nodock') && (
+        <div class="ui-layer" style={{ position: 'fixed', left: '50%', top: 10, transform: 'translateX(-50%)', zIndex: 41 }}>
+          <div class="dock">
+            {['monitor', 'keyboard', 'chat', 'shield', 'chart', 'full', 'exit'].map((i) => (
+              <button key={i} onClick={() => mock.note('dock ' + i)}>
+                <Icon name={i} />
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
       {!q.has('nolog') && (
         <div
           class="lab-log"

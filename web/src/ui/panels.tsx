@@ -14,7 +14,9 @@ const Panel = ({ title, children, wide }: { title: string; children: any; wide?:
 );
 
 // ------------------------------------------------------------------ display / quality
-export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, onFit, video }: { onFit?: () => void; video: RefObject<HTMLVideoElement>; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void; onReselect: () => void; onClose: () => void }) {
+export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, onFit, video }: { onFit?: () => void; video: RefObject<HTMLVideoElement>; s: RemoteSession; hello: any; prefs: ViewPrefs; setPrefs: (p: Partial<ViewPrefs>) => void; onReselect: (region?: string) => void; onClose: () => void }) {
+  const [region, setRegion] = useState(s.relayId);
+  const sites = s.systemRelays ? s.sig.welcome?.relays || [] : [];
   const v = s.vstate;
   const displays: any[] = hello?.displays || [];
   const { res, fps, kbps, codec } = s.stats;
@@ -26,7 +28,7 @@ export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, o
         <h3>画面与画质</h3>
         <div class="row">
           {onFit && <button type="button" class="btn sm" onClick={onFit}>完整桌面</button>}
-          <button type="button" class="btn ghost sm icon-only" aria-label="关闭画面面板" onClick={onClose}><Icon name="close" size="sm" /></button>
+          <button type="button" class="btn ghost sm icon-only" aria-label="关闭画面面板" onClick={onClose}><Icon variant="vector" name="close" size="sm" /></button>
         </div>
       </header>
       {displays.length > 1 && <label class="display-field">显示器
@@ -42,14 +44,34 @@ export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, o
         </label>
         <label class="display-field">显示方式
           <select class="input" value={prefs.scale} onChange={e => setPrefs({ scale: e.currentTarget.value as ViewPrefs['scale'] })}>
-            <option value="fit">适应窗口</option><option value="cover">等比铺满（裁边）</option>
-            <option value="1:1">原始像素</option><option value="stretch">拉伸（改变比例）</option>
+            <option value="fit">适应窗口</option><option value="cover">等比铺满</option>
+            <option value="1:1">原始像素</option><option value="stretch">拉伸铺满</option>
           </select>
         </label>
       </div>
+      {prefs.quality !== 'text' && <div class="display-priority">
+        <div class="seg" role="group" aria-label="动态画质策略">
+          {([true, false] as const).map(lock => (
+            <button key={String(lock)} class={(prefs.motionClarity !== false) === lock ? 'on' : ''}
+              aria-pressed={(prefs.motionClarity !== false) === lock}
+              onClick={() => setPrefs({ motionClarity: lock })}>{lock ? '动态清晰' : '流畅优先'}</button>
+          ))}
+        </div>
+        <span class="small dim">{prefs.motionClarity !== false
+          ? '快速移动时保持画面尺寸，带宽不足时先降帧率。'
+          : '优先追随刷新率，自动画质可按负载调整分辨率。'}</span>
+      </div>}
       <div class="display-field">帧率上限
         <FpsPicker value={prefs.fps} onChange={fps => setPrefs({ fps })} />
         {prefs.quality === 'text' && <span class="small dim">文字优先最高 30 FPS</span>}
+      </div>
+      <div class="display-field">GPU 锐化
+        <div class="seg" role="group" aria-label="GPU 锐化">
+          {([['off', '关'], ['std', '标准'], ['high', '超清']] as const).map(([mode, label]) => (
+            <button key={mode} type="button" class={(prefs.sharpen ?? 'off') === mode ? 'on' : ''} aria-pressed={(prefs.sharpen ?? 'off') === mode} onClick={() => setPrefs({ sharpen: mode })}>{label}</button>
+          ))}
+        </div>
+        <span class="small dim">关闭锐化可减少一次 GPU 绘制。</span>
       </div>
       <div class="display-columns display-sliders">
         <label class="display-field" for="remote-bitrate"><span>码率上限 <b>{prefs.maxKbps ? prefs.maxKbps / 1000 + ' Mbps' : '自动'}</b></span>
@@ -57,24 +79,34 @@ export function DisplayPanel({ s, hello, prefs, setPrefs, onReselect, onClose, o
             onInput={e => setPrefs({ maxKbps: Number(e.currentTarget.value) * 1000 })} />
         </label>
         <div class="display-field"><div class="display-brightness"><label for="remote-luminance">观看亮度 <b>{prefs.brightness}%</b></label>
-          {prefs.brightness !== 100 && <button type="button" class="display-reset" aria-label="恢复默认亮度" title="恢复默认亮度" onClick={() => setPrefs({ brightness: 100 })}><Icon name="refresh" size="sm" /></button>}
+          {prefs.brightness !== 100 && <button type="button" class="display-reset" aria-label="恢复默认亮度" title="恢复默认亮度" onClick={() => setPrefs({ brightness: 100 })}><Icon variant="vector" name="refresh" size="sm" /></button>}
           </div>
           <input id="remote-luminance" type="range" min={50} max={120} step={5} value={prefs.brightness} style={{ '--v': (prefs.brightness - 50) / 70 }}
             onInput={e => setPrefs({ brightness: Number(e.currentTarget.value) })} />
         </div>
       </div>
       <div class="display-options">
-        {!s.viewOnly && <Check label="本地绘制鼠标" checked={prefs.cursor === 'local'} onChange={on => setPrefs({ cursor: on ? 'local' : 'embed' })} />}
+        {!s.viewOnly && !!hello?.caps?.matchRes && <Check label="匹配被控分辨率" checked={prefs.matchRes !== false} onChange={on => setPrefs({ matchRes: on })} />}
+        {!s.viewOnly && <Check label="本地光标" checked={prefs.cursor === 'local'} onChange={on => setPrefs({ cursor: on ? 'local' : 'embed' })} />}
         <Check label="远程声音" checked={prefs.audio} onChange={on => setPrefs({ audio: on })} />
       </div>
       <footer class="display-foot">
         <div class="display-readout">
           <span>{received ? `实收 ${received}` : '等待首帧'}{received && fps != null && kbps != null && ` · ${fps} FPS · ${(kbps / 1000).toFixed(1)} Mbps`}</span>
-          {v?.fps > 0 && <span>编码目标 {v.fps} FPS{v.codec || codec ? ` · ${v.codec || codec}` : ''}</span>}
+          {v?.fps > 0 && <span>编码目标 {s.hstats.motionFps || v.fps} FPS{v.codec || codec ? ` · ${v.codec || codec}` : ''}</span>}
           {s.hstats.colorMode && <span>{s.hstats.colorMode === 'hdr-sdr' ? 'HDR → SDR · GPU 色调映射' : s.hstats.colorMode === 'system-sdr' ? 'HDR 显示器 · 系统 SDR 采集' : 'SDR · BT.709'}</span>}
         </div>
-        <div class="display-actions"><button type="button" class="btn sm" onClick={() => s.refreshPicture()}>刷新画面</button>
-          <button type="button" class="btn sm" title="断开当前会话并重新探测可用线路" onClick={onReselect}>重新选线连接</button></div>
+        <div class="route-info"><span class="ellipsis">{s.stats.path || '正在检测线路'}</span>
+          {s.stats.rtt != null && <b>{s.stats.rtt} ms</b>}
+          <button type="button" class="btn sm ghost" onClick={() => s.refreshPicture()}>刷新画面</button></div>
+        <div class="display-actions">
+          {sites.length > 0 && <select aria-label="中继线路" class="input" value={region} onChange={e => setRegion(e.currentTarget.value)}>
+            <option value="">自动选线</option>
+            {sites.map(node => <option key={node.id} value={node.id}>{node.name}</option>)}
+          </select>}
+          <button type="button" class="btn sm" title="断开后重新建立连接" onClick={() => onReselect(region)}>重新选线连接</button>
+        </div>
+        {region && <span class="small dim">本次重连将通过所选中继，恢复自动选线可再次尝试直连。</span>}
       </footer>
     </section>
   );
@@ -288,7 +320,7 @@ export function FilesPanel({ s }: { s: RemoteSession }) {
         </button>
         <input class="input grow mono small" value={path} onKeyDown={(e) => e.key === 'Enter' && list((e.target as HTMLInputElement).value)} />
         <button class="btn primary" onClick={() => fileInput.current?.click()}>
-          <Icon name="plus" size="sm" /> 上传
+          <Icon variant="vector" name="plus" size="sm" /> 上传
         </button>
         <input ref={fileInput} type="file" multiple class="hidden" onChange={(e) => (e.target as HTMLInputElement).files && upload((e.target as HTMLInputElement).files!)} />
       </div>
@@ -303,7 +335,7 @@ export function FilesPanel({ s }: { s: RemoteSession }) {
         {ents.map((e) => (
           <div class={`row between file-row ${e.dir ? 'is-dir' : ''}`} onDblClick={() => e.dir && list(path + (path.endsWith(sep) ? '' : sep) + e.name)} onClick={() => e.dir && list(path + (path.endsWith(sep) ? '' : sep) + e.name)}>
             <span class="row" style={{ gap: 8, minWidth: 0 }}>
-              <Icon name={e.dir ? 'folder' : 'file'} size="sm" />
+              <Icon variant="vector" name={e.dir ? 'folder' : 'file'} size="sm" />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</span>
             </span>
             {!e.dir && (
@@ -433,10 +465,10 @@ export function PowerPanel({ s, privacy, block, caps }: { s: RemoteSession; priv
     <Panel title="隐私与电源">
       <div class="col">
         <button class={`btn ${privacy ? 'active' : ''}`} onClick={() => s.ctl({ t: 'privacy', on: !privacy })}>
-          <Icon name="shield" size="sm" /> {privacy ? '关闭隐私屏' : '开启隐私屏（对方屏幕黑屏，你仍可看到）'}
+          <Icon variant="vector" name="shield" size="sm" /> {privacy ? '关闭隐私屏' : '开启隐私屏（对方屏幕黑屏，你仍可看到）'}
         </button>
         <button class={`btn ${block ? 'active' : ''}`} onClick={() => s.ctl({ t: 'block', on: !block })}>
-          <Icon name="lock" size="sm" /> {block ? '恢复对方键鼠' : '禁用对方本地键鼠'}
+          <Icon variant="vector" name="lock" size="sm" /> {block ? '恢复对方键鼠' : '禁用对方本地键鼠'}
         </button>
         {caps.power && (
           <div class="row wrap" style={{ marginTop: 6 }}>
@@ -505,115 +537,96 @@ export function MorePanel({ s, video, showStats, setShowStats, canPair }: { s: R
     toast('开始录制');
   };
   return (
-    <Panel title="更多">
+    <Panel title="会话工具">
       <div class="col">
         <button class="btn" onClick={shot}>
-          <Icon name="eye" size="sm" /> 截图
+          <Icon variant="vector" name="eye" size="sm" /> 保存截图
         </button>
         <button class={`btn ${rec ? 'danger' : ''}`} onClick={record}>
-          <Icon name="disc" size="sm" /> {rec ? '停止录制并保存' : '录制远程画面'}
+          <Icon variant="vector" name="disc" size="sm" /> {rec ? '停止录制并保存' : '录制远程画面'}
         </button>
         <button class={`btn ${showStats ? 'active' : ''}`} onClick={() => setShowStats(!showStats)}>
-          <Icon name="chart" size="sm" /> 性能浮层（Ctrl+Alt+F3）
+          <Icon variant="vector" name="chart" size="sm" /> 性能浮层 <kbd>Ctrl + Alt + F3</kbd>
         </button>
         {canPair && (
           <button class="btn primary" onClick={() => s.ctl({ t: 'pair', name: localStorage.getItem('wpr.name') || navigator.platform })}>
-            记住这台设备（以后免密直连）
+            <Icon variant="vector" name="lock" size="sm" /> 记住这台设备
           </button>
         )}
-        <div class="small dim">连接耗时 {Math.round(s.connectMs)} ms · 验证方式 {s.authKind.split(':')[0]}</div>
+        <div class="small dim">连接用时 {(s.connectMs / 1000).toFixed(2)} 秒 · {({ pair: '已配对', temp: '临时验证码', perm: '安全密码', acct: '账号验证', ask: '手动授权' } as Record<string, string>)[s.authKind.split(':')[0]] || '已验证'}</div>
       </div>
     </Panel>
   );
 }
 
 // ------------------------------------------------------------------ performance overlay
-// A pixel HUD. Stats arrive at 1 Hz; sparklines are plain DOM bars re-rendered on
-// that tick only — nothing runs per frame.
+// Keep history local to this overlay. Four paths update once a second.
 const HIST = 24;
-type Hist = Record<'rtt' | 'fps' | 'mbps' | 'loss', number[]>;
-const hudHist: Hist = { rtt: [], fps: [], mbps: [], loss: [] };
-let hudLast: any = null;
-let hudSess: RemoteSession | null = null;
-
-function Spark({ label, value, unit, data, tone, max }: { label: string; value: string; unit: string; data: number[]; tone: string; max?: number }) {
-  const top = Math.max(max || 0, ...data, 1);
-  return (
-    <div class={`hud-cell ${tone}`}>
-      <div class="hud-k">{label}</div>
-      <div class="hud-v">
-        {value}
-        <small>{unit}</small>
-      </div>
-      <div class="spark">
-        {Array.from({ length: HIST }, (_, i) => {
-          const v = data[data.length - HIST + i];
-          return <i key={i} style={v == null ? { height: 0 } : { height: Math.max(8, Math.round((v / top) * 8) * 12.5) + '%' }} />;
-        })}
-      </div>
-    </div>
-  );
+function Spark({ label, value, unit, data, tone, max = 1 }: {
+  label: string; value: string; unit: string; data: number[]; tone: string; max?: number
+}) {
+  const top = Math.max(max, ...data, 1);
+  const points = data.map((v, i) => `${3 * (HIST - data.length + i)},${18 - 16 * v / top}`).join(' ');
+  return <div class={`hud-cell ${tone}`}>
+    <div class="hud-k">{label}</div>
+    <div class="hud-v">{value}<small>{unit}</small></div>
+    <svg viewBox="0 0 69 20" preserveAspectRatio="none" aria-hidden="true">
+      <polygon points={`${3 * (HIST - data.length)},20 ${points} 69,20`} opacity=".12" fill="currentColor" />
+      <polyline points={points} fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+    </svg>
+  </div>;
 }
 
-export function StatsOverlay({ s, stats, hello }: { s: RemoteSession; stats: any; hello: any }) {
-  const v = s.vstate || {};
-  const x = s.stats as any;
-  if (hudSess !== s) {
-    hudSess = s;
-    hudLast = null;
-    (Object.keys(hudHist) as (keyof Hist)[]).forEach((k) => (hudHist[k] = []));
+export function StatsOverlay({ s, stats, hello, onSettings, onClose }: {
+  s: RemoteSession; stats: any; hello: any; onSettings: () => void; onClose: () => void
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const history = useRef<{ last?: object; samples: number[][] }>({ samples: [] });
+  const { rtt, fps, kbps, lossPct: loss } = stats;
+  const h = s.hstats || {}, v = s.vstate || {};
+  const target = h.motionFps || v.fps || 60;
+  const samples = history.current.samples;
+  if (history.current.last !== stats && rtt != null) {
+    history.current.last = stats;
+    samples.push([rtt, fps || 0, (kbps || 0) / 1000, loss || 0]);
+    if (samples.length > HIST) samples.shift();
   }
-  if (hudLast !== stats && stats && stats.rtt != null) {
-    hudLast = stats;
-    const push = (k: keyof Hist, n: number) => {
-      hudHist[k].push(n);
-      if (hudHist[k].length > HIST) hudHist[k].shift();
-    };
-    push('rtt', stats.rtt ?? 0);
-    push('fps', stats.fps ?? 0);
-    push('mbps', (stats.kbps || 0) / 1000);
-    push('loss', stats.lossPct ?? 0);
-  }
-  const rows: [string, string][] = [
-    ['画面', `${stats.codec || v.codec || '?'} · ${stats.res || `${v.w}×${v.h}`} · ${stats.fps ?? 0} fps`],
-    ['网络延迟', `${stats.rtt ?? '?'} ms · ${stats.path || '…'}`],
-    ['画面状态', ({ waiting: '等待首帧', moving: '正在更新', quiet: '本秒没有新画面', recovering: '正在请求新画面' } as Record<string,string>)[stats.picture] || '等待采样'],
-    ['端到端', x.captureToDisplayMs != null ? `采集到显示 ${x.captureToDisplayMs} ms` : stats.e2eMs != null ? `≈ ${stats.e2eMs} ms` : '—'],
-    ['被控编码', stats.hostEncMs != null ? `${stats.hostEncMs} ms · 采集→发出 ${stats.hostMs ?? '—'} ms` : '—'],
-    ...(stats.hostMs != null && s.hstats?.sendMs != null ? [['发送队列', `写入 RTP ${s.hstats.sendMs.toFixed(1)} ms · 本秒丢弃 ${s.hstats.queueDrops || 0} 帧`] as [string, string]] : []),
-    ['本机解码', stats.decodeMs != null ? `${stats.decodeMs} ms · 缓冲 ${stats.jitterMs ?? '—'} ms` : '—'],
-    ['码率', `${((stats.kbps || 0) / 1000).toFixed(1)} / ${((s.hstats?.target ?? v.kbps ?? 0) / 1000).toFixed(1)} Mbps · 估计带宽 ${stats.bwe ? (stats.bwe / 1000).toFixed(1) + ' Mbps' : '—'}`],
-    ['丢包', `${stats.lossPct ?? 0}% · 卡顿 ${stats.freeze ?? 0}`],
+  const quiet = stats.picture === 'quiet';
+  const congested = h.queueMs >= 35 || loss >= 2;
+  const transport = stats.relayTransport ? ` · ${stats.relayTransport}` : '';
+  const res = stats.res || (v.w && v.h ? `${v.w}×${v.h}` : '等待首帧');
+  const ms = (n?: number) => n == null ? '—' : `${n.toFixed(1)} ms`;
+  const rate = (n?: number) => n ? `${(n / 1000).toFixed(1)} Mbps` : '—';
+  const rows = [
+    ['采集到显示', stats.captureToDisplayMs != null ? ms(stats.captureToDisplayMs) : stats.e2eMs != null ? `估算 ${ms(stats.e2eMs)}` : '—'],
+    ['编码 · 采集到发出', `${ms(stats.hostEncMs)} / ${ms(stats.hostMs)}`],
+    ['写入 RTP · 本秒丢帧', `${ms(h.sendMs)} / ${h.queueDrops ?? 0} 帧`],
+    ['解码 · 接收缓冲', `${ms(stats.decodeMs)} / ${ms(stats.jitterMs)}`],
+    ['基础 RTT · 额外延迟', `${ms(h.baseRtt || undefined)} / ${ms(h.queueMs)}`],
+    ['编码目标 · 带宽估计', `${rate(h.target || v.kbps)} / ${rate(h.rawBwe ?? stats.bwe)}`],
+    ['本次卡顿', `${stats.freeze ?? 0} 次`],
   ];
-  const rtt = stats.rtt ?? 0;
-  const loss = stats.lossPct ?? 0;
-  const fps = stats.fps ?? 0;
-  const target = v.fps || 60;
-  return (
-    <div class="ui-layer pop hud">
-      <div class="row between hud-head">
-        <span class="hud-host ellipsis">{hello?.host?.name || '远程设备'}</span>
-        <span class="row" style={{ gap: 6 }}>
-          <span class={`lamp ${rtt < 30 ? 'on' : rtt < 80 ? 'wait' : 'off'}`} />
-          {stats.path || 'P2P'}
-        </span>
-      </div>
-      <div class="hud-grid">
-        <Spark label="延迟" value={String(rtt)} unit="ms" data={hudHist.rtt} max={60} tone={rtt < 30 ? 'ok' : rtt < 80 ? 'warn' : 'bad'} />
-        <Spark label="帧率" value={String(fps)} unit="fps" data={hudHist.fps} max={target} tone={fps >= target * 0.8 ? 'ok' : fps >= target * 0.5 ? 'warn' : 'bad'} />
-        <Spark label="码率" value={((stats.kbps || 0) / 1000).toFixed(1)} unit="Mbps" data={hudHist.mbps} tone="ok" />
-        <Spark label="丢包" value={String(loss)} unit="%" data={hudHist.loss} max={5} tone={loss < 1 ? 'ok' : loss < 5 ? 'warn' : 'bad'} />
-      </div>
-      <div class="hud-rows">
-        {rows.map(([k, val]) => (
-          <div class="row" style={{ gap: 10 }}>
-            <span class="dim" style={{ width: 64, flex: 'none' }}>
-              {k}
-            </span>
-            <span>{val}</span>
-          </div>
-        ))}
-      </div>
+  return <aside class="ui-layer pop hud" aria-label="会话性能">
+    <div class="hud-head">
+      <i class={congested || rtt >= 150 ? 'warn' : ''} />
+      <strong class="ellipsis">{hello?.host?.name || '远程设备'}</strong>
+      <span class="ellipsis">{stats.path || '正在选线'}{transport}</span>
+      <button aria-label="关闭性能浮层" onClick={onClose}><Icon variant="vector" name="close" size="sm" /></button>
     </div>
-  );
+    <div class="hud-grid">
+      <Spark label={stats.rttSource === 'SCTP' ? '控制往返' : '网络往返'} value={String(rtt ?? '—')} unit="ms" data={samples.map(v => v[0])} max={60} tone={rtt >= 150 ? 'bad' : rtt >= 60 ? 'warn' : ''} />
+      <Spark label="解码帧率" value={String(fps ?? '—')} unit="fps" data={samples.map(v => v[1])} max={target} tone={quiet || fps >= target * 0.7 ? 'cool' : 'warn'} />
+      <Spark label="接收码率" value={kbps == null ? '—' : (kbps / 1000).toFixed(1)} unit="Mbps" data={samples.map(v => v[2])} tone="cool" />
+      <Spark label="丢包" value={String(loss ?? '—')} unit="%" data={samples.map(v => v[3])} max={5} tone={loss >= 5 ? 'bad' : loss >= 1 ? 'warn' : ''} />
+    </div>
+    <div class="hud-foot">
+      <span>{res} · {stats.codec || v.codec || '—'}</span>
+      <span>{quiet ? '静止' : stats.picture === 'recovering' ? '恢复中' : `目标 ${target} fps`}</span>
+      <button onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>{expanded ? '收起' : '详情'}<Icon variant="vector" name="up" size="sm" /></button>
+    </div>
+    {expanded && <div class="hud-rows">
+      {rows.map(([label, value]) => <div key={label}><span>{label}</span><b>{value}</b></div>)}
+      <button class="hud-settings" onClick={onSettings}>{congested ? '检测到拥塞 · 调整画质与线路' : '画质与线路设置'} <span>›</span></button>
+    </div>}
+  </aside>;
 }

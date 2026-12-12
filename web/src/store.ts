@@ -19,10 +19,14 @@ export interface ViewPrefs {
   brightness: number; // local video presentation, 50–120 percent
   quality: 'auto' | 'text' | 'smooth' | 'hd' | 'ultra' | 'uhd' | 'original';
   fps: number;
+  motionClarity?: boolean; // preserve the viewport and budget bits per frame during fast motion
   maxKbps: number; // 0 = auto
   codec: 'auto' | 'H264' | 'H265' | 'AV1';
   cursor: 'local' | 'embed';
   scale: 'fit' | 'cover' | 'stretch' | '1:1';
+  sharpen?: 'off' | 'std' | 'high'; // client GPU FidelityFX CAS sharpening (defaults to 'off')
+  prefsVer?: number; // internal schema version for one-time preference migrations
+  matchRes?: boolean; // auto-match host resolution in fullscreen / mobile (UU-Remote style)
   audio: boolean;
   clipboard: boolean;
   stats: boolean;
@@ -33,6 +37,8 @@ export interface ViewPrefs {
   touchHaptics: boolean; // vibrate on touch-key press (where supported)
   touchSpeed: number; // trackpad cursor speed multiplier
   touchLook: number; // 游戏视角 pointer-mode sensitivity multiplier
+  touchStyle?: 'uu' | 'pixel'; // overlay visual language: 现代圆键 (UU) / 像素方键
+  touchRail?: boolean; // show the UU-style right-edge quick rail on touch sessions
   name: string; // how we introduce ourselves to hosts
   forceRelay: boolean; // always go through the nearest relay (bad P2P paths, strict firewalls)
   dockHidden: boolean; // phones: the session toolbar is folded away (a pull-tab brings it back)
@@ -41,9 +47,39 @@ export interface ViewPrefs {
 const KEY_DEV = 'wpr.devices';
 const KEY_PREFS = 'wpr.prefs';
 
+const cleanDeviceId = (id: string) => String(id || '').replace(/\D/g, '');
+
+function mergeDeviceEntry(prev: Device, next: Device): Device {
+  const newer = (next.last || 0) >= (prev.last || 0) ? next : prev;
+  const older = newer === next ? prev : next;
+  return {
+    ...older,
+    ...newer,
+    id: cleanDeviceId(newer.id || older.id),
+    name: newer.name || older.name || '',
+    os: newer.os || older.os,
+    version: newer.version || older.version,
+    pairing: newer.pairing || older.pairing,
+    savedPassword: newer.savedPassword || older.savedPassword,
+    note: newer.note !== undefined ? newer.note : older.note,
+    fav: newer.fav !== undefined ? newer.fav : older.fav,
+    last: Math.max(newer.last || 0, older.last || 0),
+  };
+}
+
 export function loadDevices(): Device[] {
   try {
-    return JSON.parse(localStorage.getItem(KEY_DEV) || '[]');
+    const raw = JSON.parse(localStorage.getItem(KEY_DEV) || '[]');
+    if (!Array.isArray(raw)) return [];
+    const byId = new Map<string, Device>();
+    for (const d of raw) {
+      const id = cleanDeviceId(d?.id);
+      if (!id) continue;
+      const entry = { ...d, id };
+      const prev = byId.get(id);
+      byId.set(id, prev ? mergeDeviceEntry(prev, entry) : entry);
+    }
+    return [...byId.values()].sort((a, b) => (b.last || 0) - (a.last || 0));
   } catch {
     return [];
   }
@@ -53,6 +89,7 @@ let pushTimer = 0;
 let acctTimer = 0;
 export function saveDevices(list: Device[]) {
   saveDevicesLocal(list);
+  window.dispatchEvent(new CustomEvent('wpr-devices', { detail: list }));
   // Signed in: push the change to the account (end-to-end encrypted), debounced.
   if (loadAccount()) {
     clearTimeout(acctTimer);
@@ -62,14 +99,14 @@ export function saveDevices(list: Device[]) {
 
 function saveDevicesLocal(list: Device[]) {
   localStorage.setItem(KEY_DEV, JSON.stringify(list.slice(0, 200)));
-  // Desktop app: also persist in the agent's data folder (survives restarts / port changes).
+  // Local host app (desktop or Android host): also persist in the host's data folder.
   if (isLocal()) {
     clearTimeout(pushTimer);
     pushTimer = window.setTimeout(() => api('devices', list.slice(0, 200)).catch(() => {}), 300);
   }
 }
 
-/** Desktop app: merge the agent's saved devices with this view's copy, newest wins. */
+/** Local host app: merge the agent's saved devices with this view's copy, newest wins. */
 export async function syncDevices(): Promise<Device[]> {
   if (!isLocal()) return loadDevices();
   let remote: Device[] = [];
@@ -78,35 +115,47 @@ export async function syncDevices(): Promise<Device[]> {
   } catch {
     return loadDevices();
   }
-  const byId = new Map<string, Device>();
-  for (const d of [...remote, ...loadDevices()]) {
-    const prev = byId.get(d.id);
-    if (!prev) byId.set(d.id, d);
-    else {
-      const newer = (d.last || 0) >= (prev.last || 0) ? d : prev;
-      byId.set(d.id, { ...prev, ...newer, pairing: newer.pairing || prev.pairing || d.pairing, note: newer.note || prev.note, fav: newer.fav ?? prev.fav });
-    }
-  }
-  const merged = [...byId.values()].sort((a, b) => (b.last || 0) - (a.last || 0));
-  saveDevices(merged);
+  const del = loadDeleted();
+  const merged = mergeDevices(Array.isArray(remote) ? remote : [], loadDevices(), del);
+  saveDevicesLocal(merged);
   window.dispatchEvent(new CustomEvent('wpr-devices', { detail: merged }));
   return merged;
 }
 
 export function upsertDevice(d: Partial<Device> & { id: string }): Device[] {
+  const id = cleanDeviceId(d.id);
+  if (!id) return loadDevices();
   const list = loadDevices();
-  const i = list.findIndex((x) => x.id === d.id);
-  const merged: Device = { name: '', last: Date.now(), ...(i >= 0 ? list[i] : {}), ...d } as Device;
+  const i = list.findIndex((x) => x.id === id);
+  const existing = i >= 0 ? list[i] : undefined;
+  const incoming: Device = {
+    last: Date.now(),
+    ...(existing || {}),
+    ...d,
+    id,
+    name: d.name || existing?.name || '',
+    os: d.os || existing?.os,
+    version: d.version || existing?.version,
+    pairing: d.pairing || existing?.pairing,
+    savedPassword: d.savedPassword || existing?.savedPassword,
+  };
   if (i >= 0) list.splice(i, 1);
-  list.unshift(merged);
+  list.unshift(incoming);
+  // Resurrect if this device had a delete tombstone before reconnecting.
+  const del = loadDeleted();
+  if (del[id] && del[id] <= (incoming.last || Date.now())) {
+    delete del[id];
+    saveDeleted(del);
+  }
   saveDevices(list);
   return list;
 }
 
 export function removeDevice(id: string): Device[] {
-  const list = loadDevices().filter((d) => d.id !== id);
+  const clean = cleanDeviceId(id);
+  const list = loadDevices().filter((d) => d.id !== clean);
   const del = loadDeleted();
-  del[id] = Date.now(); // tombstone, so other signed-in devices drop it too
+  del[clean] = Date.now(); // tombstone, so other signed-in devices drop it too
   saveDeleted(del);
   saveDevices(list);
   return list;
@@ -128,21 +177,27 @@ function saveDeleted(d: Record<string, number>) {
 
 function mergeDevices(a: Device[], b: Device[], deleted: Record<string, number>): Device[] {
   const byId = new Map<string, Device>();
-  for (const d of [...a, ...b]) {
-    const prev = byId.get(d.id);
-    if (!prev) {
-      byId.set(d.id, d);
-      continue;
-    }
-    const newer = (d.last || 0) >= (prev.last || 0) ? d : prev;
-    const older = newer === d ? prev : d;
-    byId.set(d.id, { ...older, ...newer, pairing: newer.pairing || older.pairing, note: newer.note ?? older.note });
+  for (const raw of [...a, ...b]) {
+    const id = cleanDeviceId(raw?.id);
+    if (!id) continue;
+    const d = { ...raw, id };
+    const prev = byId.get(id);
+    byId.set(id, prev ? mergeDeviceEntry(prev, d) : d);
   }
-  return [...byId.values()].filter((d) => !(deleted[d.id] && deleted[d.id] >= (d.last || 0))).sort((x, y) => (y.last || 0) - (x.last || 0));
+  return [...byId.values()]
+    .filter((d) => !(deleted[d.id] && deleted[d.id] >= (d.last || 0)))
+    .sort((x, y) => (y.last || 0) - (x.last || 0));
+}
+
+function vaultSignature(devices: Device[], deleted: Record<string, number>): string {
+  const delKeys = Object.keys(deleted).sort();
+  const normDel: Record<string, number> = {};
+  for (const k of delKeys) normDel[k] = deleted[k];
+  return JSON.stringify({ devices, deleted: normDel });
 }
 
 let syncing: Promise<void> | null = null;
-/** Pull the account vault, merge with this device's list, push the result. */
+/** Pull the account vault, merge with this device's list, and push only when changed. */
 export function syncAccount(): Promise<void> {
   if (syncing) return syncing;
   syncing = (async () => {
@@ -150,12 +205,26 @@ export function syncAccount(): Promise<void> {
     if (!acct) return;
     for (let attempt = 0; attempt < 3; attempt++) {
       const { ver, data } = await pullVault(acct);
-      const del = { ...(data?.deleted || {}) };
-      for (const [id, t] of Object.entries(loadDeleted())) del[id] = Math.max(del[id] || 0, t);
-      const merged = mergeDevices(data?.devices || [], loadDevices(), del);
+      const remoteDevices = Array.isArray(data?.devices) ? data!.devices : [];
+      const remoteDeleted = data?.deleted || {};
+      const del: Record<string, number> = { ...remoteDeleted };
+      for (const [id, t] of Object.entries(loadDeleted())) {
+        const clean = cleanDeviceId(id);
+        if (clean) del[clean] = Math.max(del[clean] || 0, t);
+      }
+      const localBefore = loadDevices();
+      const merged = mergeDevices(remoteDevices, localBefore, del);
+      const normalizedRemote = mergeDevices(remoteDevices, [], remoteDeleted);
+      const localChanged = JSON.stringify(localBefore) !== JSON.stringify(merged);
       saveDevicesLocal(merged);
       saveDeleted(del);
-      window.dispatchEvent(new CustomEvent('wpr-devices', { detail: merged }));
+      if (localChanged || attempt === 0) {
+        window.dispatchEvent(new CustomEvent('wpr-devices', { detail: merged }));
+      }
+      // Skip writing when the remote vault already matches the merged state.
+      if (data && vaultSignature(merged, del) === vaultSignature(normalizedRemote, remoteDeleted)) {
+        return;
+      }
       try {
         await pushVault(acct, ver, { v: 1, devices: merged, deleted: del });
         return;
@@ -168,7 +237,7 @@ export function syncAccount(): Promise<void> {
 }
 
 const defaultName = () => {
-  const ua = navigator.userAgent;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   if (/iPhone/.test(ua)) return 'iPhone';
   if (/iPad/.test(ua)) return 'iPad';
   if (/Android/.test(ua)) return 'Android';
@@ -177,17 +246,27 @@ const defaultName = () => {
   return 'Linux PC';
 };
 
+const PREFS_VER = 2;
+
 export function loadPrefs(): ViewPrefs {
+  const isTouch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   const d: ViewPrefs = {
-    quality: 'auto', brightness: 100, fps: 0, maxKbps: 0, codec: 'auto', cursor: 'local', scale: 'fit', audio: true, clipboard: true,
+    quality: 'auto', motionClarity: true, brightness: 100, fps: 0, maxKbps: 0, codec: 'auto', cursor: 'local', scale: 'fit', sharpen: 'off', prefsVer: PREFS_VER, matchRes: true, audio: true, clipboard: true,
     stats: false, macToWin: true, touchMode: 'trackpad', layout: 'office', name: defaultName(),
-    touchKeys: true, touchHaptics: true, touchSpeed: 1, touchLook: 1, forceRelay: false, dockHidden: false,
+    touchKeys: true, touchHaptics: true, touchSpeed: 1, touchLook: 1, touchStyle: 'uu', touchRail: true, forceRelay: false, dockHidden: isTouch,
   };
   try {
     const saved = JSON.parse(localStorage.getItem(KEY_PREFS) || '{}');
-    const p = { ...d, ...saved };
+    const p: ViewPrefs = { ...d, ...saved, stats: false };
     // The old fill preference distorted ultrawide desktops on laptop screens.
     if (!['fit', 'cover', 'stretch', '1:1'].includes(p.scale)) p.scale = 'fit';
+    // Migrate pre-v2 saved prefs where sharpen defaulted to 'std' so users get zero-copy
+    // direct video out of the box unless they explicitly re-enable GPU sharpening.
+    if ((saved.prefsVer ?? 0) < PREFS_VER && saved.sharpen === 'std') {
+      p.sharpen = 'off';
+    }
+    if (!['off', 'std', 'high'].includes(p.sharpen as string)) p.sharpen = 'off';
+    p.prefsVer = PREFS_VER;
     return p;
   } catch {
     return d;
@@ -195,7 +274,7 @@ export function loadPrefs(): ViewPrefs {
 }
 
 export function savePrefs(p: ViewPrefs) {
-  localStorage.setItem(KEY_PREFS, JSON.stringify(p));
+  localStorage.setItem(KEY_PREFS, JSON.stringify({ ...p, prefsVer: PREFS_VER }));
 }
 
 export const fmtId = (id: string) => id.replace(/\D/g, '').replace(/(\d{3})(?=\d)/g, '$1 ').trim();

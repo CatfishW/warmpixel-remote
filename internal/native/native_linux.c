@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // native_linux.c — Linux (X11) implementation of native.h: init, displays,
 // permissions, cursor shape watcher, cursor position, session helpers.
 //

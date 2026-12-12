@@ -66,7 +66,7 @@ func (u *updater) snapshot() map[string]any {
 	return map[string]any{
 		"state": u.state, "current": host.Version, "latest": u.latest, "notes": u.notes, "error": u.errMsg,
 		"progress": u.progress, "lastCheck": u.lastCheck, "auto": !u.a.Cfg.Get().NoAutoUpdate, "platform": platformKey(),
-		"updatedFrom": u.updatedFrom, "updatedAt": u.updatedAt, "controllerSessions": u.controllers.Load(),
+		"updatedFrom": u.updatedFrom, "updatedAt": u.updatedAt, "controllerSessions": max(int32(0), u.controllers.Load()),
 	}
 }
 
@@ -81,6 +81,12 @@ func (u *updater) set(f func()) {
 
 // Check asks for a check now; install=true also installs right away.
 func (u *updater) Check(install bool) {
+	if install {
+		select {
+		case <-u.kick:
+		default:
+		}
+	}
 	select {
 	case u.kick <- install:
 	default:
@@ -149,8 +155,13 @@ func (u *updater) run(ctx context.Context) {
 				}
 			}
 		}
+		recheck := false
 		if manual || !u.a.Cfg.Get().NoAutoUpdate {
-			u.cycle(ctx, install)
+			recheck = u.cycle(ctx, install)
+		}
+		if recheck {
+			t.Reset(0)
+			continue
 		}
 		u.mu.Lock()
 		failed := u.state == "error"
@@ -173,7 +184,63 @@ func nextUpdateInterval(failures int) time.Duration {
 	return min(4*time.Minute, time.Minute<<min(failures-1, 2))
 }
 
-func (u *updater) cycle(ctx context.Context, install bool) {
+var (
+	idleGrace   = 30 * time.Second
+	idlePoll    = 3 * time.Second
+	idleWaitMax = 12 * time.Minute
+	installFn   = installAndRestart
+)
+
+func (u *updater) isBusy() bool {
+	if u.a != nil && len(u.a.Sessions()) != 0 {
+		return true
+	}
+	return u.controllers.Load() > 0
+}
+
+// waitForIdle waits until both host sessions and local controller sessions have
+// been idle for idleGrace before automatic installation. Returns (doInstall, recheck):
+//   - doInstall=true: safe to install now (idle grace elapsed or manual install kick)
+//   - recheck=true: re-fetch the manifest (manual check kick or waited idleWaitMax while busy)
+func (u *updater) waitForIdle(ctx context.Context, install bool) (doInstall, recheck bool) {
+	if install {
+		return true, false
+	}
+	tick := time.NewTicker(idlePoll)
+	defer tick.Stop()
+	waitStart := time.Now()
+	var idleSince time.Time
+	for {
+		if u.a != nil && u.a.Cfg != nil && u.a.Cfg.Get().NoAutoUpdate {
+			return false, false
+		}
+		if u.isBusy() {
+			idleSince = time.Time{}
+			if time.Since(waitStart) >= idleWaitMax {
+				return false, true
+			}
+		} else if idleSince.IsZero() {
+			idleSince = time.Now()
+			if idleGrace <= 0 {
+				return true, false
+			}
+		} else if time.Since(idleSince) >= idleGrace {
+			return true, false
+		}
+		select {
+		case <-ctx.Done():
+			return false, false
+		case force := <-u.kick:
+			if force {
+				return true, false
+			}
+			return false, true
+		case <-tick.C:
+		}
+	}
+}
+
+func (u *updater) cycle(ctx context.Context, install bool) (recheck bool) {
 	u.set(func() { u.state, u.errMsg = "checking", "" })
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	m, err := update.Fetch(cctx, u.bases())
@@ -182,57 +249,43 @@ func (u *updater) cycle(ctx context.Context, install bool) {
 	if err != nil {
 		log.Printf("update: %v", err)
 		u.set(func() { u.state, u.errMsg, u.lastCheck = "error", err.Error(), now })
-		return
+		return false
 	}
 	if !update.Newer(m.Version, host.Version) {
 		u.set(func() { u.state, u.latest, u.notes, u.lastCheck = "latest", m.Version, m.Notes, now })
-		return
+		return false
 	}
 	f, ok := m.Files[platformKey()]
 	if !ok {
 		u.set(func() { u.state, u.latest, u.notes, u.lastCheck = "unsupported", m.Version, m.Notes, now })
-		return
+		return false
 	}
 	u.set(func() { u.state, u.latest, u.notes, u.lastCheck, u.man = "available", m.Version, m.Notes, now, m })
 	if err := canSelfUpdate(); err != nil {
 		u.set(func() { u.errMsg = err.Error() })
-		return
+		return false
 	}
 	if u.a.Cfg.Get().NoAutoUpdate && !install {
-		return // the user installs from settings
+		return false // the user installs from settings
 	}
 	if !u.download(ctx, m, f) {
-		return
+		return false
 	}
 	// Delay automatic restarts while this machine is either viewing or hosting.
-	var idleSince time.Time
-	for !install {
-		if u.a.Cfg.Get().NoAutoUpdate {
-			return
-		}
-		if len(u.a.Sessions()) != 0 || u.controllers.Load() > 0 {
-			idleSince = time.Time{}
-		} else if idleSince.IsZero() {
-			idleSince = time.Now()
-		} else if time.Since(idleSince) >= 30*time.Second {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case install = <-u.kick:
-		case <-time.After(3 * time.Second):
-		}
+	doInstall, shouldRecheck := u.waitForIdle(ctx, install)
+	if !doInstall {
+		return shouldRecheck
 	}
 	u.set(func() { u.state = "installing" })
 	log.Printf("update: installing %s → %s", host.Version, m.Version)
 	if b, err := json.Marshal(installRecord{From: host.Version, To: m.Version, At: time.Now().Unix()}); err == nil {
 		os.WriteFile(u.recordPath(), b, 0o600)
 	}
-	if err := installAndRestart(u.pkg, m.Version); err != nil { // returns only on failure
+	if err := installFn(u.pkg, m.Version); err != nil { // returns only on failure
 		log.Printf("update: install failed: %v", err)
 		u.set(func() { u.state, u.errMsg = "error", "安装失败："+err.Error() })
 	}
+	return false
 }
 
 func (u *updater) download(ctx context.Context, m *update.Manifest, f update.File) bool {
@@ -243,8 +296,10 @@ func (u *updater) download(ctx context.Context, m *update.Manifest, f update.Fil
 	ready := u.pkg == dst && u.pkgSHA == f.SHA256
 	u.mu.Unlock()
 	if ready {
-		u.set(func() { u.state = "ready" })
-		return true
+		if _, err := os.Stat(dst); err == nil {
+			u.set(func() { u.state = "ready" })
+			return true
+		}
 	}
 	u.set(func() { u.state, u.progress = "downloading", 0 })
 	last := time.Now()

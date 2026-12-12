@@ -2,7 +2,7 @@
 // and keeps the first that answers, so the connection setup path is always the
 // fastest one reachable from this network.
 
-import { probeTurn } from './turn.ts';
+import { probeTurnDetail } from './turn.ts';
 
 export interface IceServerX extends RTCIceServer {
   relay?: string;
@@ -74,6 +74,7 @@ export class Signal {
   private closed = false;
   private pingTimer = 0;
   private iceTimer = 0;
+  private aliveTimer = 0;
   private iceRefreshedAt = 0;
   rtt = 0;
 
@@ -147,6 +148,10 @@ export class Signal {
     // Pre-warm relay latency ranking immediately so clicking Connect has 0 ms probe delay.
     if (welcome.ice?.length > 1) void rankRelays(welcome.ice, 1800, false).catch(() => {});
     ws.onmessage = (ev) => {
+      if (this.aliveTimer) {
+        clearTimeout(this.aliveTimer);
+        this.aliveTimer = 0;
+      }
       let m: any;
       try {
         m = JSON.parse(ev.data);
@@ -163,6 +168,8 @@ export class Signal {
     ws.onclose = () => {
       clearInterval(this.pingTimer);
       clearInterval(this.iceTimer);
+      clearTimeout(this.aliveTimer);
+      this.aliveTimer = 0;
       this.ws = null;
       if (!this.closed) this.emit('close', {});
     };
@@ -195,49 +202,73 @@ export class Signal {
       }, 4000);
     });
   }
+  /** Called when a phone/tab returns from background: force-close zombie sockets quickly. */
+  probeAlive(timeoutMs = 1500) {
+    if (this.closed) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      try { this.ws?.close(); } catch {}
+      return;
+    }
+    if (this.aliveTimer) return;
+    this.raw({ t: 'ping', ts: performance.now() });
+    this.aliveTimer = window.setTimeout(() => {
+      this.aliveTimer = 0;
+      try { this.ws?.close(); } catch {}
+    }, timeoutMs);
+  }
   close() {
     this.closed = true;
     clearInterval(this.pingTimer);
     clearInterval(this.iceTimer);
+    clearTimeout(this.aliveTimer);
+    this.aliveTimer = 0;
     this.ws?.close();
   }
 }
 
 // ---- relay ranking: time a TURN allocation per region (≈ 2 RTT) and keep the best.
 
-const RELAY_CACHE = 'wpr.relayRank.v2';
-const probesByRegion = new Map<string, Promise<{relay:string; ms:number}[]>>();
+const RELAY_CACHE = 'wpr.relayRank.v3';
+export type RelayRank = { relay: string; ms: number; udp?: boolean; score?: number };
+const probesByRegion = new Map<string, Promise<RelayRank[]>>();
 
-export async function rankRelays(ice: IceServerX[], timeoutMs = 1800, fresh = false): Promise<{ relay: string; ms: number }[]> {
+if (typeof window !== 'undefined') {
+  const clearRankCache = () => { try { sessionStorage.removeItem(RELAY_CACHE); } catch {} };
+  window.addEventListener('online', clearRankCache);
+  (navigator as any).connection?.addEventListener?.('change', clearRankCache);
+}
+
+export async function rankRelays(ice: IceServerX[], timeoutMs = 1800, fresh = false): Promise<RelayRank[]> {
   const key = JSON.stringify(ice.map(s => [s.relay, s.urls]));
   const running = probesByRegion.get(key);
   if (running) return running;
   try {
     const c = JSON.parse(sessionStorage.getItem(RELAY_CACHE) || 'null');
-    if (!fresh && c && Date.now() - c.at < 2 * 60_000 && c.key === key) return c.rank;
+    if (!fresh && c && Date.now() - c.at < 90_000 && c.key === key) return c.rank;
   } catch {}
   const result = (async () => {
     const abort = new AbortController();
-    const hits: { relay: string; ms: number }[] = [];
+    const hits: RelayRank[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     let endWindow!: () => void;
     const windowClosed = new Promise<void>(ok => { endWindow = ok; });
-    const all = ice.slice(0, 8).map(async srv => {
+    const all = ice.slice(0, 12).map(async srv => {
       const urls = (Array.isArray(srv.urls) ? srv.urls : [srv.urls]).filter(u => /^turns?:/i.test(u));
       if (!urls.length || !srv.relay) return;
       try {
-        const ms = await probeTurn([{urls, username:srv.username, credential:srv.credential}], timeoutMs, abort.signal);
-        hits.push({relay:srv.relay, ms});
-        if (hits.length === 1) timer = setTimeout(endWindow, Math.max(50, Math.min(140, ms / 2)));
-        if (hits.length >= 2) endWindow();
+        const { ms, udp } = await probeTurnDetail([{ urls, username: srv.username, credential: srv.credential }], timeoutMs, abort.signal);
+        // Prefer UDP TURN over TCP-only TURN on close RTTs to avoid TCP head-of-line blocking.
+        const score = ms + (udp ? 0 : 12);
+        hits.push({ relay: srv.relay, ms, udp, score });
+        if (hits.length === 1) timer = setTimeout(endWindow, Math.max(120, Math.min(280, ms * 1.5)));
       } catch {}
     });
     await Promise.race([Promise.all(all), windowClosed]);
     clearTimeout(timer);
     abort.abort();
-    const rank = hits.sort((a,b) => a.ms-b.ms);
+    const rank = hits.sort((a, b) => (a.score ?? a.ms) - (b.score ?? b.ms));
     if (rank.length) {
-      try { sessionStorage.setItem(RELAY_CACHE, JSON.stringify({at: Date.now(), key, rank})); } catch {}
+      try { sessionStorage.setItem(RELAY_CACHE, JSON.stringify({ at: Date.now(), key, rank })); } catch {}
     }
     return rank;
   })().finally(() => probesByRegion.delete(key));
@@ -245,22 +276,34 @@ export async function rankRelays(ice: IceServerX[], timeoutMs = 1800, fresh = fa
   return result;
 }
 
-/** ICE servers to use: STUN from every region + TURN from the best two regions. */
-export function pickIce(ice: IceServerX[], rank: { relay: string; ms: number }[]): RTCIceServer[] {
-  const best = new Set(rank.filter((r) => r.ms < 1e9).slice(0, 2).map((r) => r.relay));
+/** ICE servers to use: STUN from every region + TURN from the best three regions (fastest first). */
+export function pickIce(ice: IceServerX[], rank: RelayRank[], keepUDP = false): RTCIceServer[] {
+  const best = new Set(rank.filter((r) => r.ms < 1e9).slice(0, 3).map((r) => r.relay));
   const out: RTCIceServer[] = [];
-  const ordered = [...ice].sort((a,b) => {
-    const time = (s: IceServerX) => rank.find(r => r.relay === s.relay)?.ms ?? Infinity;
-    return time(a)-time(b);
+  const ordered = [...ice].sort((a, b) => {
+    const score = (s: IceServerX) => {
+      const hit = rank.find(r => r.relay === s.relay);
+      return hit ? (hit.score ?? hit.ms) : Infinity;
+    };
+    return score(a) - score(b);
   });
   for (const s of ordered) {
     const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
-    const stun = urls.filter((u) => u.startsWith('stun:'));
+    const stun = urls.filter(u => /^stuns?:/i.test(u));
+    const udp = keepUDP && ice.length <= 4 ? urls.filter(u => /^turn:/i.test(u) && !/transport=tcp/i.test(u)) : [];
     if (best.size === 0 || best.has(s.relay || '')) {
       out.push({ urls, username: s.username, credential: s.credential });
+    } else if (udp.length) {
+      out.push({ urls: [...stun, ...udp], username: s.username, credential: s.credential });
     } else if (stun.length) {
       out.push({ urls: stun });
     }
   }
   return out;
+}
+
+/** Scope TURN credentials to an explicitly selected system site. */
+export function selectRegion(ice: IceServerX[], id: string): RTCIceServer[] {
+  if (!id || !ice.some(s => s.relay === id)) return ice;
+  return pickIce(ice, [{ relay: id, ms: 0 }]);
 }

@@ -18,6 +18,13 @@
 @property(nonatomic, strong) NSMenuItem *passItem;
 @property(nonatomic, copy) NSString *url;
 @property(nonatomic) int iconState; // 0 offline, 1 online, 2 controlled
+@property(nonatomic) BOOL inSession;
+@property(nonatomic, strong) id playbackActivity;
+@property(nonatomic) BOOL hasSavedHomeFrame;
+@property(nonatomic) NSRect savedHomeFrame;
+@property(nonatomic, strong) NSColor *savedHomeBg;
+@property(nonatomic, strong) NSAppearance *savedHomeAppearance;
+@property(nonatomic) double lastVideoAspect;
 @end
 
 static WPRAppDelegate *g_app;
@@ -65,6 +72,41 @@ static NSColor *hex_color(NSString *hex) {
 	return [NSColor colorWithSRGBRed:((v >> 16) & 0xff) / 255.0 green:((v >> 8) & 0xff) / 255.0 blue:(v & 0xff) / 255.0 alpha:1];
 }
 
+static int screen_refresh_hz(NSWindow *win) {
+	NSScreen *screen = win.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+	if (!screen) return 60;
+	if (@available(macOS 12.0, *)) {
+		NSInteger hz = screen.maximumFramesPerSecond;
+		if (hz > 0) return (int)hz;
+	}
+	return 60;
+}
+
+// WebKit defaults PreferPageRenderingUpdatesNear60FPSEnabled=YES on macOS, throttling
+// WKWebView compositor / rAF / rVFC / cursor updates to 60 Hz even on 120 Hz ProMotion.
+// Disable it safely via runtime lookup so live remote sessions render at full native Hz.
+static void disable_webkit_60fps_cap(WKPreferences *prefs) {
+	if (!prefs) return;
+	@try {
+		SEL listSels[2] = { NSSelectorFromString(@"_features"), NSSelectorFromString(@"_experimentalFeatures") };
+		SEL setSels[2] = { NSSelectorFromString(@"_setEnabled:forFeature:"), NSSelectorFromString(@"_setEnabled:forExperimentalFeature:") };
+		for (int i = 0; i < 2; i++) {
+			if (![WKPreferences respondsToSelector:listSels[i]] || ![prefs respondsToSelector:setSels[i]]) continue;
+			NSArray *(*listFn)(id, SEL) = (NSArray *(*)(id, SEL))[WKPreferences methodForSelector:listSels[i]];
+			void (*setFn)(id, SEL, BOOL, id) = (void (*)(id, SEL, BOOL, id))[prefs methodForSelector:setSels[i]];
+			NSArray *features = listFn(WKPreferences.class, listSels[i]);
+			for (id feat in features) {
+				NSString *key = [feat valueForKey:@"key"];
+				if ([key isEqualToString:@"PreferPageRenderingUpdatesNear60FPSEnabled"]) {
+					setFn(prefs, setSels[i], NO, feat);
+					return;
+				}
+			}
+		}
+	} @catch (NSException *e) {
+	}
+}
+
 @implementation WPRAppDelegate
 
 - (WKWebViewConfiguration *)webConfig {
@@ -76,6 +118,7 @@ static NSColor *hex_color(NSString *hex) {
 		[cfg.preferences setValue:@YES forKey:@"fullScreenEnabled"];
 	} @catch (NSException *e) {
 	}
+	disable_webkit_60fps_cap(cfg.preferences);
 	return cfg;
 }
 
@@ -207,15 +250,74 @@ static NSColor *hex_color(NSString *hex) {
 	self.window.releasedWhenClosed = NO;
 	self.window.delegate = self;
 	self.window.frameAutosaveName = @"WarmpixelRemoteMain";
-	self.web = [[WKWebView alloc] initWithFrame:frame configuration:[self webConfig]];
+	[self.window center];
+	WKWebViewConfiguration *cfg = [self webConfig];
+	int hz = screen_refresh_hz(self.window);
+	[self installRefreshHzScript:hz onController:cfg.userContentController];
+	self.web = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
 	self.web.UIDelegate = self;
 	self.web.navigationDelegate = self;
 	self.web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 	if (@available(macOS 13.3, *)) self.web.inspectable = getenv("WPR_WEB_INSPECT") != NULL;
 	[self.web setValue:@NO forKey:@"drawsBackground"];
 	self.window.contentView = self.web;
-	[self.window center];
 	[self.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:self.url]]];
+}
+
+- (void)installRefreshHzScript:(int)hz onController:(WKUserContentController *)uc {
+	if (!uc) return;
+	[uc removeAllUserScripts];
+	[uc addUserScript:[[WKUserScript alloc]
+	                      initWithSource:[NSString stringWithFormat:@"window.__wprRefreshHz = %d;", hz]
+	                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+	                    forMainFrameOnly:YES]];
+}
+
+- (void)pushRefreshHz {
+	if (!self.web || !self.window) return;
+	int hz = screen_refresh_hz(self.window);
+	[self installRefreshHzScript:hz onController:self.web.configuration.userContentController];
+	NSString *js = [NSString stringWithFormat:@"window.__wprRefreshHz = %d; window.dispatchEvent(new CustomEvent('wpr-refresh-hz',{detail:%d}));", hz, hz];
+	[self.web evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+	[self pushRefreshHz];
+}
+
+- (void)windowDidChangeScreenProfile:(NSNotification *)notification {
+	[self pushRefreshHz];
+}
+
+// Restrict the latency-sensitive scheduling hint to foreground playback.
+// Never hold the activity while the window is hidden or only serving as a host.
+- (void)updatePlaybackActivity {
+	BOOL active = self.inSession && self.window.isKeyWindow;
+	if (active && !self.playbackActivity) {
+		self.playbackActivity = [NSProcessInfo.processInfo beginActivityWithOptions:
+		    NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+		    reason:@"Interactive remote desktop"];
+	} else if (!active && self.playbackActivity) {
+		[NSProcessInfo.processInfo endActivity:self.playbackActivity];
+		self.playbackActivity = nil;
+	}
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+	[self updatePlaybackActivity];
+	[self pushRefreshHz];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+	[self updatePlaybackActivity];
+}
+
+- (void)applicationDidChangeScreenParameters:(NSNotification *)notification {
+	[self pushRefreshHz];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+	if (webView == self.web) [self pushRefreshHz];
 }
 
 - (void)showWindow {
@@ -240,12 +342,80 @@ static NSColor *hex_color(NSString *hex) {
 	[self hideWindow];
 	return NO;
 }
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+	self.window.contentAspectRatio = NSMakeSize(0, 0);
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+	[self pushRefreshHz];
+	[self.web evaluateJavaScript:@"window.dispatchEvent(new CustomEvent('wpr-native-fullscreen',{detail:true}))" completionHandler:nil];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+	[self pushRefreshHz];
+	[self.web evaluateJavaScript:@"window.dispatchEvent(new CustomEvent('wpr-native-fullscreen',{detail:false}))" completionHandler:nil];
+	if (self.inSession && self.lastVideoAspect > 0) {
+		double ar = self.lastVideoAspect;
+		self.lastVideoAspect = 0;
+		[self fitWindowToAspectWidth:ar * 1000.0 height:1000.0];
+	} else if (!self.inSession && self.hasSavedHomeFrame) {
+		[self.window setFrame:self.savedHomeFrame display:YES animate:YES];
+		self.hasSavedHomeFrame = NO;
+	}
+}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
 	[self showWindow];
 	return YES;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
 	return NO;
+}
+
+- (void)fitWindowToAspectWidth:(double)vw height:(double)vh {
+	if (!self.window || !self.inSession || vw < 16 || vh < 16) return;
+	if ((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+	double aspect = vw / vh;
+	if (aspect < 0.35) aspect = 0.35;
+	if (aspect > 3.6) aspect = 3.6;
+	// Ignore tiny fluctuations when resolution adjusts within the same aspect ratio.
+	if (self.lastVideoAspect > 0 && fabs(aspect - self.lastVideoAspect) / self.lastVideoAspect < 0.015) return;
+	self.lastVideoAspect = aspect;
+
+	NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+	if (!screen) return;
+	NSRect vis = screen.visibleFrame;
+	NSRect frame = self.window.frame;
+	NSRect content = [self.window contentRectForFrameRect:frame];
+	CGFloat chromeW = frame.size.width - content.size.width;
+	CGFloat chromeH = frame.size.height - content.size.height;
+
+	CGFloat maxW = floor((vis.size.width - chromeW) * 0.94);
+	CGFloat maxH = floor((vis.size.height - chromeH) * 0.92);
+	if (maxW < 360 || maxH < 220) return;
+
+	// Choose a generous natural size matching the remote screen's exact aspect ratio
+	// (eliminates black letterbox bars on ultrawide monitors & portrait phones alike).
+	CGFloat targetW = maxW;
+	CGFloat targetH = floor(targetW / aspect);
+	if (targetH > maxH) {
+		targetH = maxH;
+		targetW = floor(targetH * aspect);
+	}
+	if (targetW < 360) targetW = 360;
+	if (targetH < 220) targetH = 220;
+
+	CGFloat newW = targetW + chromeW;
+	CGFloat newH = targetH + chromeH;
+	CGFloat cx = NSMidX(frame);
+	CGFloat cy = NSMidY(frame);
+	CGFloat newX = floor(cx - newW * 0.5);
+	CGFloat newY = floor(cy - newH * 0.5);
+	if (newX < vis.origin.x) newX = vis.origin.x;
+	if (newY < vis.origin.y) newY = vis.origin.y;
+	if (newX + newW > NSMaxX(vis)) newX = floor(NSMaxX(vis) - newW);
+	if (newY + newH > NSMaxY(vis)) newY = floor(NSMaxY(vis) - newH);
+
+	// Lock window content aspect ratio while in session so manual corner drags never add black bars.
+	self.window.contentAspectRatio = NSMakeSize(vw, vh);
+	[self.window setFrame:NSMakeRect(newX, newY, newW, newH) display:YES animate:YES];
 }
 
 // ---- messages from the web views
@@ -256,10 +426,48 @@ static NSColor *hex_color(NSString *hex) {
 	if ([t isEqual:@"theme"] && message.webView == self.web) {
 		NSColor *c = hex_color(m[@"bg"]);
 		if (c) {
-			self.window.backgroundColor = c;
+			self.savedHomeBg = c;
 			CGFloat b = c.brightnessComponent;
-			self.window.appearance = [NSAppearance appearanceNamed:(b < 0.5 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+			NSAppearance *ap = [NSAppearance appearanceNamed:(b < 0.5 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+			self.savedHomeAppearance = ap;
+			if (!self.inSession) {
+				self.window.backgroundColor = c;
+				self.window.appearance = ap;
+			}
 		}
+	} else if ([t isEqual:@"session"] && message.webView == self.web) {
+		BOOL on = [m[@"on"] boolValue];
+		if (on == self.inSession) return;
+		self.inSession = on;
+		[self updatePlaybackActivity];
+		self.lastVideoAspect = 0;
+		BOOL isFS = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+		if (on) {
+			if (!isFS) {
+				self.savedHomeFrame = self.window.frame;
+				self.hasSavedHomeFrame = YES;
+			}
+			self.window.minSize = NSMakeSize(360, 220);
+			self.window.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.06 blue:0.06 alpha:1.0];
+			self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+			if (@available(macOS 12.0, *)) {
+				self.web.underPageBackgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.06 blue:0.06 alpha:1.0];
+			}
+			[self.web setValue:@YES forKey:@"drawsBackground"];
+			[self pushRefreshHz];
+		} else {
+			self.window.contentAspectRatio = NSMakeSize(0, 0);
+			self.window.minSize = NSMakeSize(440, 560);
+			[self.web setValue:@NO forKey:@"drawsBackground"];
+			if (self.savedHomeBg) self.window.backgroundColor = self.savedHomeBg;
+			if (self.savedHomeAppearance) self.window.appearance = self.savedHomeAppearance;
+			if (!isFS && self.hasSavedHomeFrame) {
+				[self.window setFrame:self.savedHomeFrame display:YES animate:YES];
+				self.hasSavedHomeFrame = NO;
+			}
+		}
+	} else if ([t isEqual:@"video-aspect"] && message.webView == self.web) {
+		[self fitWindowToAspectWidth:[m[@"w"] doubleValue] height:[m[@"h"] doubleValue]];
 	} else if ([t isEqual:@"copy"]) {
 		[self copyText:m[@"text"]];
 	} else if ([t isEqual:@"open"]) {
@@ -331,10 +539,16 @@ static NSColor *hex_color(NSString *hex) {
 	NSOpenPanel *p = [NSOpenPanel openPanel];
 	p.allowsMultipleSelection = parameters.allowsMultipleSelection;
 	p.canChooseDirectories = NO;
-	[p beginSheetModalForWindow:self.window
-	          completionHandler:^(NSModalResponse r) {
-		          completionHandler(r == NSModalResponseOK ? p.URLs : nil);
-	          }];
+	if (self.window) {
+		[p beginSheetModalForWindow:self.window
+		          completionHandler:^(NSModalResponse r) {
+			          completionHandler(r == NSModalResponseOK ? p.URLs : nil);
+		          }];
+	} else {
+		[p beginWithCompletionHandler:^(NSModalResponse r) {
+			completionHandler(r == NSModalResponseOK ? p.URLs : nil);
+		}];
+	}
 }
 @end
 
